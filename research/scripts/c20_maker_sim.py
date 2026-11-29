@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """c20_maker_sim.py — resting-order (maker) simulation of the shadow rules, next to the taker entry of c11 section 7.
 
-    python research/scripts/c20_maker_sim.py research/data/books.sqlite [--data-dir research/data] [--cap 5000]
+    python research/scripts/c20_maker_sim.py research/data/books.sqlite [--data-dir research/data] [--cap 5000] [--every 120]
 
 Same four rules, same filters (none / v1 / v2 / v3), same $ cap per rule per event-day as c11 section 7. The only change is HOW
 the trade is entered:
@@ -38,6 +38,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=5000)
 ap.add_argument("--fee-rate", type=float, default=0.01, help="taker fee rate (taker column only): fee = shares x rate x price x (1 - price)")
 ap.add_argument("--out", default=None, help="pickle of every simulated position (default <data-dir>/c20_maker.pkl)")
+ap.add_argument("--every", type=int, default=0, help="use at most one snapshot per this many seconds (0 = all). The logger ran at 120s to 2026-11-29 12:00 UTC "
+                                                     "and 60s after: --every 120 puts both periods on the same footing (a bot that looks every 2 minutes)")
 a = ap.parse_args()
 
 CELLS = [
@@ -166,6 +168,11 @@ for asset in ("ethereum", "bitcoin"):
         b = pd.read_sql("SELECT ts, event_date, direction, strike, resolve_ts, spot, best_bid, best_ask, bids_json, asks_json FROM books "
                         "WHERE family=? AND asset=? AND spot IS NOT NULL ORDER BY ts", con, params=(fam, asset))
         if b.empty: continue
+        if a.every > 0:                                    # thin to one tick per --every seconds (10% tolerance for jitter in tick times)
+            keep, last = [], -1e18
+            for t_ in np.sort(b.ts.unique()):
+                if t_ - last >= 0.9 * a.every: keep.append(t_); last = t_
+            b = b[b.ts.isin(keep)].reset_index(drop=True)
         b["direction"] = b.direction.fillna("")
         if fam == "above":
             b["hours"] = (b.resolve_ts - b.ts) / 3600; b["pct"] = (b.spot - b.strike) / b.strike * 100
@@ -222,8 +229,12 @@ for asset in ("ethereum", "bitcoin"):
                         sub = full[(full.ts >= t0) & (full.ts <= t1 + 300)].assign(ok=lambda x: x.index.isin(okset))
                         fm = fg.get(k_)
                         if fm is None: continue
-                        if side == "yes": hit_ = fm[~fm.buy_yes]; pr = (hit_.ts.values, hit_.p_yes.values, hit_["size"].values)
-                        else: hit_ = fm[fm.buy_yes]; pr = (hit_.ts.values, (1 - hit_.p_yes).values, hit_["size"].values)
+                        # prints that can hit a resting order on our side, priced in our token. Within one second the order of prints is
+                        # not known from the data (and the database returns ties in no fixed order), so fix it: highest price first, the
+                        # order a sweeping taker trades in — which also uses up the queue ahead of us before any print trades through.
+                        hit_ = (fm[~fm.buy_yes].assign(p_our=lambda x: x.p_yes) if side == "yes" else fm[fm.buy_yes].assign(p_our=lambda x: 1 - x.p_yes))
+                        hit_ = hit_.sort_values(["ts", "p_our", "size"], ascending=[True, False, False], kind="mergesort")
+                        pr = (hit_.ts.values, hit_.p_our.values, hit_["size"].values)
                         for ts_, q_, sh_ in sim_market(sub, pr, side, mode, limit): events.append((ts_, k_, q_, sh_))
                     spent, agg = {}, {}
                     for ts_, k_, q_, sh_ in sorted(events, key=lambda x: x[0]):
@@ -244,7 +255,8 @@ P["sell"] = P.code.isin(["carry", "sellDn", "sellUp"])
 P.to_pickle(a.out or os.path.join(a.data_dir, "c20_maker.pkl"))
 days = sorted(O.event.unique())
 print(f"=== c20 resting-order simulation — {len(days)} resolved event-days ({days[0]} .. {days[-1]}), cap ${a.cap:,.0f} per rule per event-day ===")
-print(f"pending (unresolved) positions excluded: {len(pend)}\n")
+print(f"pending (unresolved) positions excluded: {len(pend)}")
+print(("snapshots thinned to one per " + str(a.every) + "s" if a.every > 0 else "all logged snapshots used (120s ticks to 2026-11-29 12:00 UTC, 60s after; --every 120 puts both on one footing)") + "\n")
 
 def summ(g):
     return pd.Series(dict(trades=len(g), losses=int(g.lost.sum()), usd=g.usd.sum(), avg_px=g.usd.sum() / g.shares.sum() if g.shares.sum() else np.nan,
