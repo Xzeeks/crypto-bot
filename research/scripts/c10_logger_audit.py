@@ -5,7 +5,7 @@
         --hit research/data/eth_hit.duckdb --above research/data/eth_above.duckdb
 
 Checks, each against an independent source where one exists:
-  A. Continuity   tick spacing (expected 120s), gaps > 5 min, uptime.
+  A. Continuity   tick spacing (120s to 2026-11-29, 60s after), gaps > 5 min, uptime.
   B. Coverage     per event-day: outcomes logged vs markets Polymarket listed (fills DBs); books per tick.
   C. Spot         logged Binance spot vs the 1m kline for that minute (kline low/high and close).
   D. Book sanity  empty sides, crossed books, prices outside (0,1).
@@ -36,8 +36,10 @@ print(f"##### {a.asset}: {len(b):,} book rows, {fmt(b.ts.min())} .. {fmt(b.ts.ma
 
 # ---------- A. continuity ----------
 ticks = np.sort(b.ts.unique()); gaps = np.diff(ticks)
-span = ticks[-1] - ticks[0]; lost = gaps[gaps > 300].sum() - 120 * (gaps > 300).sum()
-print(f"\n=== A. continuity ===\nticks {len(ticks):,} (expected ~{span // 120 + 1:,}); interval median {np.median(gaps):.0f}s, p99 {np.percentile(gaps, 99):.0f}s, max {gaps.max():.0f}s")
+# the tick interval can change over the life of the log (120s to 2026-11-29, 60s after): expected ticks use the local interval, day by day
+span = ticks[-1] - ticks[0]; cad = pd.Series(gaps).groupby(ticks[:-1] // 86400).transform("median").values
+lost = (gaps[gaps > 300] - cad[gaps > 300]).sum(); expected = len(ticks) + int(round((gaps[gaps > 300] / cad[gaps > 300] - 1).sum()))
+print(f"\n=== A. continuity ===\nticks {len(ticks):,} (expected ~{expected:,}); interval median {np.median(gaps):.0f}s (last 24h: {np.median(gaps[ticks[:-1] > ticks[-1] - 86400]):.0f}s), p99 {np.percentile(gaps, 99):.0f}s, max {gaps.max():.0f}s")
 big = [(ticks[i], gaps[i]) for i in np.argsort(-gaps)[:8] if gaps[i] > 300]
 for t, g in big: print(f"  gap {g/60:6.1f} min starting {fmt(t)} NY")
 up = 1 - lost / span
@@ -189,7 +191,8 @@ ab_ = b[b.family == "above"]
 if len(ab_):
     lastrow = ab_.groupby(["event_date", "strike"]).agg(last=("ts", "max"), rts=("resolve_ts", "first"), n=("ts", "size"), first=("ts", "min")).reset_index()
     done = lastrow[lastrow.rts < b.ts.max() - 600]; stopped = done[done["last"] < done.rts - 300]
-    exp = ((lastrow["last"] - lastrow["first"]) // 120 + 1); thin = lastrow[(lastrow.n < 0.98 * exp) & (exp > 50)]
+    tk = np.sort(ab_.ts.unique()); exp = np.searchsorted(tk, lastrow["last"].values, "right") - np.searchsorted(tk, lastrow["first"].values, "left")   # ticks the logger ran between a market's first and last row
+    thin = lastrow[(lastrow.n < 0.98 * exp) & (exp > 50)]
     print(f"logger close ladder: {len(done)} finished markets, logging stopped more than 5 min before the print on {len(stopped)}; markets missing more than 2% of their snapshots: {len(thin)}")
     if len(stopped): print(stopped.assign(stopped_at=stopped["last"].map(fmt), print_at=stopped.rts.map(fmt))[["event_date", "strike", "stopped_at", "print_at"]].head(10).to_string(index=False))
     note("G logger to print", stopped.empty and thin.empty, f"{len(stopped)} markets stopped early, {len(thin)} thin")

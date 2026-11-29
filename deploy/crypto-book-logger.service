@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/crypto-bot
-ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/logger/book_logger.py --db /root/crypto-bot/data/books.sqlite --assets ethereum,bitcoin --interval 120
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/logger/book_logger.py --db /root/crypto-bot/data/books.sqlite --assets ethereum,bitcoin --interval 60
 Restart=always
 RestartSec=15
 Environment=PYTHONUNBUFFERED=1
