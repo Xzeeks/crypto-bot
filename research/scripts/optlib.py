@@ -6,6 +6,7 @@
   vol_clock(data_dir, asset, ..) "volatility time": hours weighted by how much the price moves in that hour of the week
   total_var(...)                 total variance from now to a settlement time at given strikes, interpolated between Deribit expiries
   p_above(...)                   P(close > K), smile skew included        p_touch(...)   P(barrier touched), reflection formula (approximate)
+  load_quote_smiles(...)         the same smiles from the droplet's logged quotes (deribit.sqlite), keyed by logger tick; quote_key() picks the tick
 """
 import os
 from datetime import datetime, timezone
@@ -107,3 +108,28 @@ def p_touch(S, B, w, up):
     if up: p = N((-b - w / 2) / sw) + (S / B) * N((-b + w / 2) / sw)
     else: p = N((-b + w / 2) / sw) + (S / B) * N((-b - w / 2) / sw)
     return np.where(b <= 0, np.nan, np.clip(p, 0.0, 1.0))
+
+
+# ---------- live quotes from the droplet logger (logger/deribit_logger.py -> deribit.sqlite) ----------
+def load_quote_smiles(D, asset):
+    """Smiles from the logged Deribit quotes: per logger tick and expiry, Deribit's mark implied volatility by strike.
+    -> (near, exps, ticks) with the same shapes total_var() takes, keyed by the tick's unix time instead of an hour; None if no file."""
+    import sqlite3
+    p = os.path.join(D, "deribit.sqlite")
+    if not os.path.exists(p): return None
+    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    q = pd.read_sql("SELECT ts, expiry_ts, strike, AVG(mark_iv) AS iv FROM options WHERE asset = ? AND mark_iv > 5 AND mark_iv < 400 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+                    con, params=({"ethereum": "ETH", "bitcoin": "BTC"}[asset],)); con.close()
+    if q.empty: return None
+    near, exps = {}, {}
+    for (ts, exp), s in q.groupby(["ts", "expiry_ts"]):
+        if exp > ts and len(s) >= 3:
+            near[(int(ts), int(exp))] = (s.strike.values, s.iv.values / 100.0); exps.setdefault(int(ts), []).append(int(exp))
+    return near, {u: sorted(v) for u, v in exps.items()}, np.array(sorted(exps))
+
+
+def quote_key(ticks, t, max_age=900):
+    """Latest logger tick at or before each time in t (array), or -1 where the newest one is older than max_age seconds."""
+    t = np.asarray(t); i = np.searchsorted(ticks, t, "right") - 1
+    k = np.where(i >= 0, ticks[np.maximum(i, 0)], -1)
+    return np.where((k >= 0) & (t - k <= max_age), k, -1).astype(np.int64)

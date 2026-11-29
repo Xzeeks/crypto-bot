@@ -2,6 +2,7 @@
 """c23_options_shadow.py — the options check as a shadow candidate on the touch ladder (rules frozen 2026-11-29).
 
     python research/scripts/c21_deribit_backfill.py --asset BTC && python research/scripts/c21_deribit_backfill.py --asset ETH   # refresh option trades first
+    bash deploy/pull_deribit.sh                                                                                                  # and the live quotes
     python research/scripts/c23_options_shadow.py research/data/books.sqlite [--data-dir research/data]
 
 c22 found that on the touch ladder, when Deribit options disagree with Polymarket, about half the gap is real (and that on the
@@ -17,7 +18,9 @@ against the logged book exactly like c11 section 7 (first qualifying snapshot pe
                      probability is at least --buy-gap (5c) above the offer. Every level bought keeps that gap. Smaller cap
                      (--buy-cap, $1,000 per asset per event-day): it is a lottery-side trade.
 
-Option-implied probability: optlib.py — Deribit trades from the two hours before the snapshot's hour (no look-ahead).
+Option-implied probability: optlib.py. Where the droplet's logged Deribit quotes exist (research/data/deribit.sqlite, brought over by
+deploy/pull_deribit.sh; logged since 2026-11-29) the latest quote tick at most 15 minutes before the snapshot is used; otherwise
+Deribit trades from the two hours before the snapshot's hour. Neither looks ahead.
 The thresholds (0.5c, 5c, 2-50c, 6-24h) were read off c22's tables on data to 2026-11-28, so event-days up to --frozen
 (2026-11-29) are in-sample. Only later days test the candidates; the report shows the two periods separately.
 """
@@ -26,7 +29,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import duckdb, numpy as np, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from optlib import vol_clock, load_smiles, total_var, p_touch
+from optlib import vol_clock, load_smiles, total_var, p_touch, load_quote_smiles, quote_key
 pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40); pd.set_option("display.max_rows", 400)
 NY = ZoneInfo("America/New_York"); EPS = 1e-9
 ap = argparse.ArgumentParser()
@@ -72,15 +75,23 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 
-def add_opt(q, sm, V):
-    """option-implied touch probability for each snapshot row (nan where the options give nothing usable)."""
-    near, far, exps = sm; out = pd.Series(np.nan, index=q.index)
-    for (ed, d, k, use), g in q.groupby(["event_date", "direction", "strike", q.ts // 3600], sort=False):
-        t = g.ts.values.astype(float); T = float(wend(ed))
-        w = total_var(near, far, exps, V, int(use), t, T, np.array([float(k)]))
+def add_opt(q, sm, V, qs):
+    """Option-implied touch probability for each snapshot row, and where it came from: 'quotes' = the droplet's logged Deribit
+    quotes (latest tick at most 15 minutes before the snapshot), 'trades' = Deribit trades of the two hours before the snapshot's hour."""
+    near, far, exps = sm; out = pd.Series(np.nan, index=q.index); src = pd.Series("none", index=q.index)
+    key = pd.Series(-1, index=q.index, dtype="int64")
+    if qs is not None: key[:] = quote_key(qs[2], q.ts.values)
+    for (ed, d, k, kq), g in q.groupby(["event_date", "direction", "strike", key], sort=False):
+        if kq < 0: continue
+        w = total_var(qs[0], {}, qs[1], V, int(kq), g.ts.values.astype(float), float(wend(ed)), np.array([float(k)]))
         if w is None: continue
-        out.loc[g.index] = p_touch(g.spot.values, float(k), w[:, 0], d == "↑")
-    return out
+        p = p_touch(g.spot.values, float(k), w[:, 0], d == "↑"); out.loc[g.index] = p; src.loc[g.index[~np.isnan(p)]] = "quotes"
+    rest = q[out.isna()]
+    for (ed, d, k, use), g in rest.groupby(["event_date", "direction", "strike", rest.ts // 3600], sort=False):
+        w = total_var(near, far, exps, V, int(use), g.ts.values.astype(float), float(wend(ed)), np.array([float(k)]))
+        if w is None: continue
+        p = p_touch(g.spot.values, float(k), w[:, 0], d == "↑"); out.loc[g.index] = p; src.loc[g.index[~np.isnan(p)]] = "trades"
+    return out, src
 
 
 con = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
@@ -90,6 +101,7 @@ for asset in ("ethereum", "bitcoin"):
         if not os.path.exists(os.path.join(D, need)): raise SystemExit(f"missing {need} in {D}")
     kk = load_k(asset)
     near, far, exps, (d_lo, d_hi) = load_smiles(D, asset); V, _ = vol_clock(D, asset, d_lo, d_hi)
+    qs = load_quote_smiles(D, asset)
     b = pd.read_sql("SELECT ts, event_date, direction, strike, resolve_ts, spot, best_bid, best_ask, bids_json, asks_json FROM books "
                     "WHERE family='hit' AND asset=? AND spot IS NOT NULL ORDER BY ts", con, params=(asset,))
     if b.empty: continue
@@ -105,9 +117,9 @@ for asset in ("ethereum", "bitcoin"):
         if q.empty: continue
         q["px"] = 1 - q.best_bid; q = q[q.px.notna() & (q.px <= c["limit"] + EPS)].sort_values(["ts", "pct"])
         if q.empty: continue
-        q["opt"] = add_opt(q, (near, far, exps), V); q["fair"] = 1 - q.opt; q["edge"] = q.fair - q.px
+        q["opt"], q["src"] = add_opt(q, (near, far, exps), V, qs); q["fair"] = 1 - q.opt; q["edge"] = q.fair - q.px
         q["v1"] = [keep_v1(kk, c["code"], ts_, sp_) for ts_, sp_ in zip(q.ts, q.spot)]
-        cover.append(dict(cell=f"{SHORT[asset]} {c['code']}", snapshots=len(q), with_options=int(q.opt.notna().sum())))
+        cover.append(dict(cell=f"{SHORT[asset]} {c['code']}", snapshots=len(q), with_options=int(q.opt.notna().sum()), from_quotes=int((q.src == "quotes").sum())))
         masks = {"none": pd.Series(True, index=q.index), "v1": q.v1, "opt": q.edge >= a.edge - EPS, "v1+opt": q.v1 & (q.edge >= a.edge - EPS)}
         for sname, m in masks.items():
             seen, spent = set(), {}
@@ -122,12 +134,12 @@ for asset in ("ethereum", "bitcoin"):
                 vw = cost / shares
                 T.append(dict(strategy=sname, cell=f"{SHORT[asset]} {c['code']}", kind="sell", event=r.event_date, market=f"{r.direction}{r.strike:g}",
                               entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"), pct=round(r.pct, 2), hrs=round(r.hours, 1), px=round(vw, 4),
-                              opt_fair=None if r.fair != r.fair else round(r.fair, 4), usd=cost, shares=shares, fee=shares * a.fee_rate * vw * (1 - vw), win=win))
+                              opt_fair=None if r.fair != r.fair else round(r.fair, 4), src=r.src, usd=cost, shares=shares, fee=shares * a.fee_rate * vw * (1 - vw), win=win))
     # ---------- buyOpt ----------
     q = b[b.hours.between(*BUY["hours"]) & b.best_ask.between(BUY["lo"], BUY["hi"]) & (b.pct > 0)].copy()
     if len(q):
-        q["opt"] = add_opt(q, (near, far, exps), V); q["gap"] = q.opt - q.best_ask
-        cover.append(dict(cell=f"{SHORT[asset]} buyOpt", snapshots=len(q), with_options=int(q.opt.notna().sum())))
+        q["opt"], q["src"] = add_opt(q, (near, far, exps), V, qs); q["gap"] = q.opt - q.best_ask
+        cover.append(dict(cell=f"{SHORT[asset]} buyOpt", snapshots=len(q), with_options=int(q.opt.notna().sum()), from_quotes=int((q.src == "quotes").sum())))
         seen, spent = set(), {}
         for r in q[q.gap >= a.buy_gap - EPS].sort_values(["ts", "pct"]).itertuples():
             k_ = (r.event_date, r.direction, r.strike)
@@ -139,7 +151,7 @@ for asset in ("ethereum", "bitcoin"):
             o = out.get((r.event_date, r.direction, float(r.strike))); vw = cost / shares
             T.append(dict(strategy="buyOpt", cell=f"{SHORT[asset]} buyOpt", kind="buy", event=r.event_date, market=f"{r.direction}{r.strike:g}",
                           entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"), pct=round(r.pct, 2), hrs=round(r.hours, 1), px=round(vw, 4),
-                          opt_fair=round(r.opt, 4), usd=cost, shares=shares, fee=shares * a.fee_rate * vw * (1 - vw), win=o))
+                          opt_fair=round(r.opt, 4), src=r.src, usd=cost, shares=shares, fee=shares * a.fee_rate * vw * (1 - vw), win=o))
 
 t = pd.DataFrame(T)
 if t.empty: raise SystemExit("no trades")
@@ -149,7 +161,8 @@ t.to_pickle(os.path.join(D, "c23_trades.pkl"))
 days = sorted(t.event.unique()); fwd = [d for d in days if d > a.frozen]
 print(f"=== c23 options check — {len(days)} resolved event-days ({days[0]} .. {days[-1]}); in-sample to {a.frozen}; forward days so far: {len(fwd)} ===")
 print(f"pending (unresolved) trades excluded: {len(pend)}")
-print("\nsnapshots inside each rule for which the options gave a usable probability:")
+print("\nsnapshots inside each rule for which the options gave a usable probability, and how many of those used the droplet's live quotes")
+print("(deploy/pull_deribit.sh; logged since 2026-11-29 09:52 UTC) rather than Deribit trades from the two hours before:")
 print(pd.DataFrame(cover).assign(share=lambda x: (100 * x.with_options / x.snapshots).round(0)).to_string(index=False))
 fmt = lambda x: f"{x:,.2f}" if abs(x) < 10 else f"{x:,.0f}"
 def summ(g): return pd.Series(dict(trades=len(g), losses=int(g.lost.sum()), usd=g.usd.sum(), avg_px=g.usd.sum() / g.shares.sum(), net=g.net.sum(),

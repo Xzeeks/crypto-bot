@@ -45,3 +45,14 @@ Avoid restarting within a few minutes of 12:00 ET (the close-ladder print).
 Always run the two pull scripts (`c1_eth_above_pull.py`, `c7_hit_pull.py`) before the audit or a shadow review: they refetch
 any market until it has been pulled after its end, re-list missing or unresolved days, and repair the last stored candle.
 
+
+## Deribit option quotes (since 2026-11-29)
+
+`logger/deribit_logger.py` runs on the droplet as `crypto-deribit-logger.service` (unit in `deploy/`): every 5 minutes it stores
+the BTC and ETH option quotes that expire within about three days, strikes within 20% of the price, in
+`/root/crypto-bot/data/deribit.sqlite`. Public data only, no API key.
+
+    bash deploy/pull_deribit.sh                # bring new quotes to the Mac (research/data/deribit.sqlite) and check them against the droplet
+
+`research/scripts/c23_options_shadow.py` uses these quotes where they exist and falls back to Deribit trades
+(`c21_deribit_backfill.py`) for earlier days. The book logger has run at 60-second ticks since 2026-11-29 12:00 UTC (120 before).
