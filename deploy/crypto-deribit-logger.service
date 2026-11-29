@@ -1,0 +1,15 @@
+[Unit]
+Description=Deribit BTC/ETH option quote logger (research, public data only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crypto-bot
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/logger/deribit_logger.py --db /root/crypto-bot/data/deribit.sqlite --assets BTC,ETH --interval 300
+Restart=always
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
