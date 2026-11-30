@@ -56,3 +56,13 @@ the BTC and ETH option quotes that expire within about three days, strikes withi
 
 `research/scripts/c23_options_shadow.py` uses these quotes where they exist and falls back to Deribit trades
 (`c21_deribit_backfill.py`) for earlier days. The book logger has run at 60-second ticks since 2026-11-29 12:00 UTC (120 before).
+
+## Weekly and monthly touch ladders (since 2026-11-30)
+
+`logger/period_logger.py` runs on the droplet as `crypto-period-logger.service`: every 5 minutes it stores the Yes book of every
+live barrier of the open weekly and monthly "What price will Bitcoin/Ethereum hit ..." events in
+`/root/crypto-bot/data/books_period.sqlite`. It is separate from `book_logger.py`, which keeps logging the daily ladders every minute.
+
+    bash deploy/pull_period.sh                 # bring new rows to the Mac (research/data/books_period.sqlite) and check them against the droplet
+
+History of these ladders (fills, outcomes) comes from `research/scripts/c25_hit_period_pull.py`.

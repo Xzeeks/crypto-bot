@@ -1,0 +1,15 @@
+[Unit]
+Description=Polymarket weekly/monthly touch-ladder order-book logger (research, public data only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crypto-bot
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/logger/period_logger.py --db /root/crypto-bot/data/books_period.sqlite --assets ethereum,bitcoin --interval 300
+Restart=always
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
