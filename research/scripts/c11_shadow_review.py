@@ -117,6 +117,7 @@ def walk(r, side, limit, rem):
 
 con = sqlite3.connect(a.db)
 trades, makers, days_logged, strat, sized_cand = [], [], set(), [], []
+stale_n = {}
 for asset in ("ethereum", "bitcoin"):
     K = load_k(asset); RNG = None
     for fam in ("above", "hit"):
@@ -136,6 +137,19 @@ for asset in ("ethereum", "bitcoin"):
         dcol = "direction" if fam == "hit" else "''"
         out = {(str(ed)[:10], d_, float(k)): int(o) for ed, d_, k, o in
                dd.execute(f"SELECT event_date, {dcol}, strike, outcome FROM markets WHERE outcome IS NOT NULL").fetchall()}
+        if fam == "hit":
+            # A touched barrier's book can stay up for minutes before Polymarket resolves it; if the price has bounced back the barrier
+            # looks in range again while the bet is already lost. Never use a snapshot taken after the touch, judged from Binance
+            # candles that had FINISHED by that snapshot (guard added 2026-12-07; it removed no trade from the review to that date).
+            kl_ = dd.execute("SELECT open_ts, high, low FROM klines ORDER BY open_ts").df(); kts_, khi_, klo_ = kl_.open_ts.values, kl_.high.values, kl_.low.values
+            touch_at = {}
+            for ed_, d_, k_, ws_, we_ in dd.execute("SELECT event_date, direction, strike, window_start, window_end FROM markets").fetchall():
+                i0_, i1_ = np.searchsorted(kts_, int(ws_)), np.searchsorted(kts_, int(we_))
+                if i1_ <= i0_: continue
+                h_ = (khi_[i0_:i1_] >= float(k_)) if d_ == "↑" else (klo_[i0_:i1_] <= float(k_))
+                if h_.any(): touch_at[(str(ed_)[:10], d_, float(k_))] = int(kts_[i0_:i1_][np.argmax(h_)]) + 60
+            tk_ = pd.Series([touch_at.get((e_, d_, float(k_)), np.inf) for e_, d_, k_ in zip(b.event_date, b.direction, b.strike)], index=b.index)
+            stale_ = b.ts >= tk_; stale_n[SHORT[asset]] = (int(stale_.sum()), int(b[stale_].groupby(KEYS).ngroups)); b = b[~stale_].copy()
         f = dd.execute(f"""SELECT CAST(m.event_date AS VARCHAR) AS event_date, {('m.direction' if fam == 'hit' else "''")} AS direction, m.strike,
                                   f.ts, f.price, f.size, f.side, (f.token = m.yes_token) AS is_yes
                            FROM fills f JOIN markets m USING (condition_id) WHERE f.ts >= {int(b.ts.min())}""").df(); dd.close()
@@ -240,6 +254,7 @@ def keep_v3(r):
 t["keep3"] = t.apply(keep_v3, axis=1)
 res = t.dropna(subset=["pnl"])
 print(f"##### shadow review: {len(days)} event-days logged ({days[0]} .. {days[-1]}), cap ${a.cap:,.0f} per cell per day, taker paper\n")
+print("touch-ladder snapshots left out because the barrier had already been touched (book still up): " + (", ".join(f"{a_} {n_:,} on {m_} barriers" for a_, (n_, m_) in stale_n.items()) or "none"))
 
 print("=== 1. per cell ===")
 rows = []
