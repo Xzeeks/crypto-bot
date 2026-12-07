@@ -12,7 +12,7 @@ against the logged book exactly like c11 section 7 (first qualifying snapshot pe
   SELL rules with an options check (sell downside: No on ↓ barriers 4-7% below, 2-6h left; sell upside: No on ↑ barriers 3-7%
   above, 3-9h left; No <= 0.975; $ cap per rule per event-day):
       none      the rule with no filter                          v1        filter v1 (the 24h-move rules of 2026-11-26)
-      opt       only when options say No is cheap:  (1 - option touch probability) - No price >= --edge (0.5c)
+      opt       only when options say No is cheap:  (1 - option touch probability) - No price >= --edge (0.5c), level by level
       v1+opt    both
   BUY rule  buyOpt   buy Yes on ANY touch barrier with 6-24h left, Yes offered between 2c and 50c, when the option-implied touch
                      probability is at least --buy-gap (5c) above the offer. Every level bought keeps that gap. Smaller cap
@@ -21,6 +21,8 @@ against the logged book exactly like c11 section 7 (first qualifying snapshot pe
 Option-implied probability: optlib.py. Where the droplet's logged Deribit quotes exist (research/data/deribit.sqlite, brought over by
 deploy/pull_deribit.sh; logged since 2026-11-29) the latest quote tick at most 15 minutes before the snapshot is used; otherwise
 Deribit trades from the two hours before the snapshot's hour. Neither looks ahead.
+Snapshots taken after a barrier has been touched (its book can linger for minutes) are never used (added 2026-12-07 after the
+2026-12-04 crash, where the options rule "bought" No at 2-5c on two Ethereum barriers that had been touched minutes earlier).
 The thresholds (0.5c, 5c, 2-50c, 6-24h) were read off c22's tables on data to 2026-11-28, so event-days up to --frozen
 (2026-11-29) are in-sample. Only later days test the candidates; the report shows the two periods separately.
 """
@@ -95,7 +97,7 @@ def add_opt(q, sm, V, qs):
 
 
 con = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
-T, cover = [], []
+T, cover, stale_n = [], [], {}
 for asset in ("ethereum", "bitcoin"):
     for need in (f"{PRE[asset]}_hit.duckdb", f"deribit_{PRE[asset]}.duckdb"):
         if not os.path.exists(os.path.join(D, need)): raise SystemExit(f"missing {need} in {D}")
@@ -110,7 +112,20 @@ for asset in ("ethereum", "bitcoin"):
     b["hours"] = (b.event_date.map(wend) - b.ts) / 3600
     b["pct"] = np.where(b.direction == "↑", (b.strike - b.spot) / b.spot * 100, (b.spot - b.strike) / b.spot * 100)
     dd = duckdb.connect(os.path.join(D, f"{PRE[asset]}_hit.duckdb"), read_only=True)
-    out = {(str(ed)[:10], d_, float(k)): int(o) for ed, d_, k, o in dd.execute("SELECT event_date, direction, strike, outcome FROM markets WHERE outcome IS NOT NULL").fetchall()}; dd.close()
+    out = {(str(ed)[:10], d_, float(k)): int(o) for ed, d_, k, o in dd.execute("SELECT event_date, direction, strike, outcome FROM markets WHERE outcome IS NOT NULL").fetchall()}
+    # A touched barrier's book can stay up for several minutes before Polymarket resolves it. If the price has bounced back by
+    # then, the barrier looks "4-7% away" again while its No trades at a few cents: not an opportunity, the bet is already lost.
+    # So drop every snapshot taken after the barrier was touched, judged from Binance candles that had FINISHED by that snapshot.
+    kl = dd.execute("SELECT open_ts, high, low FROM klines ORDER BY open_ts").df(); kts, khi, klo = kl.open_ts.values, kl.high.values, kl.low.values
+    wins = {(str(ed)[:10], d_, float(k)): (int(ws), int(we)) for ed, d_, k, ws, we in dd.execute("SELECT event_date, direction, strike, window_start, window_end FROM markets").fetchall()}; dd.close()
+    touch_at = {}
+    for key_, (ws, we) in wins.items():
+        i0, i1 = np.searchsorted(kts, ws), np.searchsorted(kts, we)
+        if i1 <= i0: continue
+        hit_ = (khi[i0:i1] >= key_[2]) if key_[1] == "↑" else (klo[i0:i1] <= key_[2])
+        if hit_.any(): touch_at[key_] = int(kts[i0:i1][np.argmax(hit_)]) + 60          # the touching candle has finished by this time
+    tk = pd.Series([touch_at.get((e_, d_, float(k_)), np.inf) for e_, d_, k_ in zip(b.event_date, b.direction, b.strike)], index=b.index)
+    stale = b.ts >= tk; stale_n[SHORT[asset]] = (int(stale.sum()), int(b[stale].groupby(KEYS).ngroups)); b = b[~stale].copy()
     # ---------- sell rules ----------
     for c in SELL:
         q = b[b.pct.between(*c["pct"]) & b.hours.between(*c["hours"]) & (b.direction == c["dirs"])].copy()
@@ -127,7 +142,10 @@ for asset in ("ethereum", "bitcoin"):
                 k_ = (r.event_date, r.direction, r.strike)
                 if k_ in seen: continue
                 seen.add(k_)
-                cost, shares = walk(r, "no", c["limit"], a.cap - spent.get(r.event_date, 0.0))
+                # with the options check, every level bought must itself leave the required edge against the options' fair value
+                # (2026-12-07: before this, the check looked at the best price only and then walked the book up to the rule's limit)
+                lim = min(c["limit"], r.fair - a.edge) if "opt" in sname else c["limit"]
+                cost, shares = walk(r, "no", lim, a.cap - spent.get(r.event_date, 0.0))
                 if cost <= 0: continue
                 spent[r.event_date] = spent.get(r.event_date, 0.0) + cost
                 o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else 1 - o
@@ -161,6 +179,8 @@ t.to_pickle(os.path.join(D, "c23_trades.pkl"))
 days = sorted(t.event.unique()); fwd = [d for d in days if d > a.frozen]
 print(f"=== c23 options check — {len(days)} resolved event-days ({days[0]} .. {days[-1]}); in-sample to {a.frozen}; forward days so far: {len(fwd)} ===")
 print(f"pending (unresolved) trades excluded: {len(pend)}")
+print("book snapshots left out because the barrier had already been touched (book still up, awaiting resolution): "
+      + ", ".join(f"{a_} {n_:,} snapshots on {m_} barriers" for a_, (n_, m_) in stale_n.items()))
 print("\nsnapshots inside each rule for which the options gave a usable probability, and how many of those used the droplet's live quotes")
 print("(deploy/pull_deribit.sh; logged since 2026-11-29 09:52 UTC) rather than Deribit trades from the two hours before:")
 print(pd.DataFrame(cover).assign(share=lambda x: (100 * x.with_options / x.snapshots).round(0)).to_string(index=False))
