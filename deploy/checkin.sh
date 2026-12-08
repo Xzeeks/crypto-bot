@@ -1,0 +1,29 @@
+#!/bin/bash
+# checkin.sh - the shadow check-in in one quiet command: refresh trades and candles, audit, review, expected value, options check.
+#   bash deploy/checkin.sh
+# Prints one progress line; everything the scripts print goes to research/data/checkin.log (pull steps) or their usual output files.
+# Books are not pulled here - the 6-hourly pull_all.sh timer keeps them current (run it by hand first if pull_all.status is old).
+cd "$(dirname "$0")/.." || exit 1
+P=.venv/bin/python; D=research/data; S=research/scripts; LOG=$D/checkin.log
+echo "===== $(date '+%Y-%m-%d %H:%M:%S') checkin start" > "$LOG"
+LABELS=(); CMDS=(); OUTS=()
+add() { LABELS+=("$1"); OUTS+=("$2"); CMDS+=("$3"); }
+add "ETH close-ladder trades"  "" "$P $S/c1_eth_above_pull.py --asset ethereum --days 30 --out $D/eth_above.duckdb"
+add "BTC close-ladder trades"  "" "$P $S/c1_eth_above_pull.py --asset bitcoin --days 30 --out $D/btc_above.duckdb"
+add "ETH touch-ladder trades"  "" "$P $S/c7_hit_pull.py --asset ethereum --days 30 --out $D/eth_hit.duckdb"
+add "BTC touch-ladder trades"  "" "$P $S/c7_hit_pull.py --asset bitcoin --days 30 --out $D/btc_hit.duckdb"
+add "BTC option trades"        "" "$P $S/c21_deribit_backfill.py --asset BTC"
+add "ETH option trades"        "" "$P $S/c21_deribit_backfill.py --asset ETH"
+add "ETH audit"                "$D/c10_eth.txt" "$P $S/c10_logger_audit.py $D/books.sqlite --asset ethereum --hit $D/eth_hit.duckdb --above $D/eth_above.duckdb"
+add "BTC audit"                "$D/c10_btc.txt" "$P $S/c10_logger_audit.py $D/books.sqlite --asset bitcoin --hit $D/btc_hit.duckdb --above $D/btc_above.duckdb"
+add "shadow review"            "$D/c11_review.txt" "$P $S/c11_shadow_review.py $D/books.sqlite"
+add "expected value"           "$D/c17_ev.txt" "$P $S/c17_expected_value.py"
+add "options check"            "$D/c23_options_shadow.txt" "$P $S/c23_options_shadow.py $D/books.sqlite"
+N=${#CMDS[@]}; T0=$(date +%s)
+for ((i = 0; i < N; i++)); do
+  printf "\r\033[K[%3d%%] step %d of %d: %s" $(( i * 100 / N )) $(( i + 1 )) "$N" "${LABELS[$i]}"
+  echo "----- $(date '+%H:%M:%S') ${LABELS[$i]}" >> "$LOG"
+  if [ -n "${OUTS[$i]}" ]; then ${CMDS[$i]} > "${OUTS[$i]}" 2>> "$LOG"; else ${CMDS[$i]} >> "$LOG" 2>&1; fi
+  if [ $? -ne 0 ]; then printf "\r\033[KSTOPPED at step %d of %d (%s). Last lines of %s:\n" $(( i + 1 )) "$N" "${LABELS[$i]}" "$LOG"; tail -5 "$LOG"; exit 1; fi
+done
+printf "\r\033[K[100%%] ALL DONE in %d min - outputs in %s\n" $(( ($(date +%s) - T0 + 30) / 60 )) "$D"
