@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Keeps the Mac's copy of the droplet's logged data current: runs deploy/pull_all.sh every 6 hours and at login.
+     Install:   cp deploy/mac/com.cryptobot.pullall.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cryptobot.pullall.plist
+     Run now:   launchctl kickstart gui/$(id -u)/com.cryptobot.pullall
+     Remove:    launchctl bootout gui/$(id -u)/com.cryptobot.pullall && rm ~/Library/LaunchAgents/com.cryptobot.pullall.plist
+     Result:    research/data/pull_all.status (one line), research/data/pull_all.log (detail) -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.cryptobot.pullall</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/zackliu/Projects/crypto-bot/deploy/pull_all.sh</string>
+  </array>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>/Users/zackliu/Projects/crypto-bot/research/data/pull_all.launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/zackliu/Projects/crypto-bot/research/data/pull_all.launchd.log</string>
+</dict>
+</plist>

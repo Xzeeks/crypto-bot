@@ -66,3 +66,12 @@ live barrier of the open weekly and monthly "What price will Bitcoin/Ethereum hi
     bash deploy/pull_period.sh                 # bring new rows to the Mac (research/data/books_period.sqlite) and check them against the droplet
 
 History of these ladders (fills, outcomes) comes from `research/scripts/c25_hit_period_pull.py`.
+
+## Keeping the Mac's copy current (since 2026-12-08)
+
+    bash deploy/pull_all.sh                    # all three pulls + checks; one-line result in research/data/pull_all.status
+
+`pull_all.sh` runs `pull_books.sh`, `check_sync.sh`, `pull_deribit.sh` and `pull_period.sh` in turn, then checks that each logger's
+newest row was no more than 15 minutes old when its pull began. A failed pull, a copy that does not match the droplet, or a stale
+logger shows a macOS notification. `deploy/mac/com.cryptobot.pullall.plist` runs it every 6 hours and at login (install, run-now
+and remove commands are in the comment at the top of that file).
