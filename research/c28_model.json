@@ -1,0 +1,76 @@
+{
+ "fitted_on": "2021-03-25 .. 2026-11-27",
+ "trades": 52832,
+ "hours": {
+  "carry": 24,
+  "sellDn": 6,
+  "sellUp": 9
+ },
+ "safety": 1.75,
+ "kelly": 0.1,
+ "bankroll": 20000,
+ "day_cap": 0.1,
+ "trade_cap": 1500,
+ "vol": "Deribit DVOL (30-day implied volatility, %), last hourly close known at the snapshot",
+ "inputs": "as research/c18_model.json, but daily vol % = DVOL / sqrt(365) instead of the 30-day realized vol: z = distance % / (daily vol % * sqrt(hours left / 24)); 24h fall/rise = min/max(24h move %, 0) / daily vol %; above 30d avg = 1 if the day's opening price is at or above its 30-day average; bitcoin = 1 for BTC; range so far = (day's high - low so far) / day's first price, in %, / daily vol %",
+ "rules": {
+  "carry": {
+   "features": [
+    "const",
+    "log z",
+    "24h fall",
+    "24h rise",
+    "above 30d avg",
+    "bitcoin"
+   ],
+   "coef": [
+    -1.9363218523253702,
+    -2.496400184115852,
+    -0.30915551056766155,
+    0.12099772774923287,
+    -0.49644941830623424,
+    -0.2248788195644578
+   ]
+  },
+  "sellDn": {
+   "features": [
+    "const",
+    "log z",
+    "24h fall",
+    "24h rise",
+    "above 30d avg",
+    "bitcoin",
+    "range so far"
+   ],
+   "coef": [
+    -2.0428689320260824,
+    -2.7360035691689855,
+    -0.3404557471080725,
+    -0.32509431702537955,
+    -0.3139440703274178,
+    -0.028464677897373517,
+    0.8446089408614528
+   ]
+  },
+  "sellUp": {
+   "features": [
+    "const",
+    "log z",
+    "24h fall",
+    "24h rise",
+    "above 30d avg",
+    "bitcoin",
+    "range so far"
+   ],
+   "coef": [
+    -2.13912074648203,
+    -2.977540662956695,
+    -0.30757828801190973,
+    0.4228273329299272,
+    0.22811092416027035,
+    -0.12821473518309764,
+    0.4671843312865154
+   ]
+  }
+ }
+}

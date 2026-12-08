@@ -25,9 +25,22 @@ ap = argparse.ArgumentParser()
 ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=5000)
 ap.add_argument("--trades", action="store_true", help="also print every individual trade")
 ap.add_argument("--fee-rate", type=float, default=0.01, help="Polymarket taker fee rate for these markets: fee = shares x rate x price x (1 - price). 0.01 = 'Crypto, all other markets' in the fee table as of 2026-11-28")
+ap.add_argument("--model-iv", default="research/c28_model.json", help="frozen implied-vol version of the sizing model from c28_regime_study.py --save-model (section 9)")
 ap.add_argument("--model", default="research/c18_model.json", help="frozen loss-probability model and sizing settings from c18_sizing.py --save-model (section 8)")
 a = ap.parse_args()
 MODEL = json.load(open(a.model)) if os.path.exists(a.model) else None
+MODEL_IV = json.load(open(a.model_iv)) if os.path.exists(a.model_iv) else None
+def load_dvol(asset):
+    """Hourly DVOL closes from the Deribit trades DB (c21_deribit_backfill.py): (time each close became known, value)."""
+    p_ = os.path.join(a.data_dir, f"deribit_{PRE[asset]}.duckdb")
+    if not os.path.exists(p_): return None
+    d = duckdb.connect(p_, read_only=True); x = d.execute("SELECT ts + 3600 AS t, close FROM dvol WHERE close IS NOT NULL ORDER BY 1").df(); d.close()
+    return (x.t.values.astype("int64"), x.close.values.astype(float)) if len(x) else None
+def dvol_at(DV, ts):
+    """Last hourly DVOL close known at ts; nan if there is none within 6 hours."""
+    if DV is None: return np.nan
+    i = int(np.searchsorted(DV[0], int(ts), side="right")) - 1
+    return float(DV[1][i]) if i >= 0 and int(ts) - int(DV[0][i]) <= 6 * 3600 else np.nan
 
 CELLS = [
     dict(code="carry",  fam="above", side="yes", limit=0.975, hours=(12, 24), pct={"ethereum": (5, 8), "bitcoin": (4, 8)}, dirs=None),
@@ -66,9 +79,9 @@ def load_range(asset, t_min):
     day = pd.to_datetime(k.open_ts, unit="s", utc=True).dt.tz_convert("America/New_York").dt.date; g = k.groupby(day.values)
     rng = (g.high.cummax() - g.low.cummin()) / g.close.transform("first") * 100
     return dict(zip(k.open_ts.values, rng.values))
-def predict_loss(code, asset, z, r24, above, sigd, rngz):
-    """Loss probability from the frozen model (c18). Inputs as described in the model file."""
-    m = MODEL["rules"][code]; v = {"const": 1.0, "log z": np.log(z), "24h fall": min(r24, 0) / sigd, "24h rise": max(r24, 0) / sigd, "above 30d avg": 1.0 if above else 0.0,
+def predict_loss(code, asset, z, r24, above, sigd, rngz, model=None):
+    """Loss probability from the frozen model (c18, or the one passed in). Inputs as described in the model file."""
+    m = (model or MODEL)["rules"][code]; v = {"const": 1.0, "log z": np.log(z), "24h fall": min(r24, 0) / sigd, "24h rise": max(r24, 0) / sigd, "above 30d avg": 1.0 if above else 0.0,
                                    "bitcoin": 1.0 if asset == "bitcoin" else 0.0, "range so far": rngz}
     return 1 / (1 + np.exp(-sum(c_ * v[f_] for f_, c_ in zip(m["features"], m["coef"]))))
 def tag(K, code, ts, event_date, spot):
@@ -116,10 +129,10 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 con = sqlite3.connect(a.db)
-trades, makers, days_logged, strat, sized_cand = [], [], set(), [], []
+trades, makers, days_logged, strat, sized_cand, sized_cand_iv = [], [], set(), [], [], []
 stale_n = {}
 for asset in ("ethereum", "bitcoin"):
-    K = load_k(asset); RNG = None
+    K = load_k(asset); RNG = None; DV = load_dvol(asset) if MODEL_IV else None
     for fam in ("above", "hit"):
         path = os.path.join(a.data_dir, f"{PRE[asset]}_{fam}.duckdb")
         if not os.path.exists(path): print(f"missing {path} — skipping {asset} {fam}"); continue
@@ -210,6 +223,14 @@ for asset in ("ethereum", "bitcoin"):
                 for r in qa.itertuples():
                     tg_ = tag(K, c["code"], r.ts, r.event_date, r.spot)
                     if not tg_["keep"] or tg_["rv"] is None or r.hours <= 0: continue
+                    iv_ = dvol_at(DV, r.ts) if MODEL_IV and c["code"] in MODEL_IV["rules"] else np.nan      # section 9: same inputs, typical move from the options
+                    if iv_ == iv_ and iv_ > 0:
+                        sg = iv_ / np.sqrt(365); z2 = r.pct / (sg * np.sqrt(r.hours / 24)); rng2 = 0.0 if c["code"] == "carry" else RNG.get((int(r.ts) // 60) * 60 - 60, np.nan) / sg
+                        if z2 > 0 and rng2 == rng2:
+                            p2 = predict_loss(c["code"], asset, z2, tg_["r24"], tg_["trend"] == "above", sg, rng2, MODEL_IV); L2 = MODEL_IV["safety"] * p2
+                            if r.px < 1 - L2:
+                                sized_cand_iv.append(dict(ts=int(r.ts), cell=name, asset=asset, code=c["code"], side=c["side"], event=r.event_date, direction=r.direction, strike=r.strike, pct=r.pct, hrs=r.hours, px=r.px,
+                                                          p_hat=p2, L=L2, z_left=z2, rngz=rng2, bids_json=r.bids_json, asks_json=r.asks_json, o=out.get((r.event_date, r.direction, float(r.strike))), tg=dict(tg_, iv=round(iv_, 1))))
                     sigd = tg_["rv"] / np.sqrt(365); z_ = r.pct / (sigd * np.sqrt(r.hours / 24))
                     rngz = 0.0 if c["code"] == "carry" else RNG.get((int(r.ts) // 60) * 60 - 60, np.nan) / sigd
                     if z_ <= 0 or rngz != rngz: continue
@@ -369,9 +390,9 @@ if len(S7):
     print("\nnet P&L by event-day — selling rules only | all rules:"); print(pd.concat({"selling": ds, "all": d7}, axis=1).round(0).to_string(na_rep=""))
 
 # ---------- 8. the sized strategy ----------
-if MODEL:
+def sized_section(MODEL, sized_cand, sname, head, others=()):
     BANK, KF, TCAP, DCAP, SAFE = MODEL["bankroll"], MODEL["kelly"], MODEL["trade_cap"], MODEL["bankroll"] * MODEL["day_cap"], MODEL["safety"]
-    print(f"\n=== 8. SIZED STRATEGY (model frozen on {MODEL['fitted_on']}; days after that are out of sample) ===")
+    print(head)
     print(f"Enter at the first snapshot where filter v1 passes and the price leaves a cautious edge: price < 1 - {SAFE} x predicted loss rate. Stake = {KF} x Kelly share x ${BANK:,.0f},")
     print(f"at most ${TCAP:,.0f} per trade, buying only book levels that still leave a cautious edge. One budget of ${DCAP:,.0f} per event-day across every rule and both assets, spent in time order.")
     sized, seen, spent8 = [], set(), {}
@@ -387,7 +408,7 @@ if MODEL:
         if cost < 5: continue
         spent8[cnd["event"]] = spent8.get(cnd["event"], 0.0) + cost
         o = cnd["o"]; win = None if o is None else (o if cnd["side"] == "yes" else 1 - o); vw = cost / shares; tg_ = cnd["tg"]
-        sized.append(dict(strategy="sized", cell=cnd["cell"], asset=cnd["asset"], code=cnd["code"], side=cnd["side"], hrs=round(cnd["hrs"], 2), rv=tg_["rv"], event=cnd["event"],
+        sized.append(dict(strategy=sname, cell=cnd["cell"], asset=cnd["asset"], code=cnd["code"], side=cnd["side"], hrs=round(cnd["hrs"], 2), rv=tg_["rv"], event=cnd["event"],
                           market=f"{cnd['direction']}{cnd['strike']:g}", entry=datetime.fromtimestamp(cnd["ts"], NY).strftime("%m-%d %H:%M"), waited_min=0, pct=round(cnd["pct"], 2),
                           z=round(zscore(cnd["code"], cnd["pct"], tg_["rv"]), 2), vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), win=win, pnl=None if win is None else shares * win - cost,
                           r24=tg_["r24"], trend=tg_["trend"], dow=tg_["dow"], z_left=round(cnd["z_left"], 2), p_hat=cnd["p_hat"], cautious=cnd["L"], target=target))
@@ -409,15 +430,33 @@ if MODEL:
             sb7 = S7.dropna(subset=["pnl"]); sb7 = sb7[~sb7.cell.str.endswith("buyT")]
             cmp_ = [dict(book=("no filter" if l_ == "none" else l_) + ", flat up to the cap", trades=len(y_), losses=int((y_.win == 0).sum()), staked=round(y_.usd.sum()), net=round(y_.pnl.sum() - y_.fee.sum()),
                          roi=f"{(y_.pnl.sum() - y_.fee.sum())/y_.usd.sum():+.1%}" if y_.usd.sum() > 0 else "") for l_ in ("none", "v1", "v2", "v3") for y_ in [sb7[sb7.strategy == l_]]]
+            for l_, y_ in others:
+                y_ = y_.dropna(subset=["pnl"]) if len(y_) else y_
+                if len(y_): cmp_.append(dict(book=l_, trades=len(y_), losses=int((y_.win == 0).sum()), staked=round(y_.usd.sum()), net=round(y_.pnl.sum() - y_.fee.sum()), roi=f"{(y_.pnl.sum() - y_.fee.sum())/y_.usd.sum():+.1%}"))
             cmp_.append(dict(book="sized (this section)", trades=len(R8), losses=int((R8.win == 0).sum()), staked=round(R8.usd.sum()), net=round(R8.pnl.sum() - R8.fee.sum()), roi=f"{(R8.pnl.sum() - R8.fee.sum())/R8.usd.sum():+.1%}"))
             print("\nselling rules side by side (paper, taker, after fees):"); print(pd.DataFrame(cmp_).to_string(index=False))
         print("\nnet P&L and stake by event-day:"); print(pd.DataFrame({"net": d8.round(0), "staked": u8.round(0), "trades": S8.groupby("event").size()}).to_string(na_rep=""))
         show8 = S8.assign(usd=S8.usd.round(0), target=S8.target.round(0), net=(S8.pnl - S8.fee).round(0), p_hat=(S8.p_hat * 100).round(2), cautious=(S8.cautious * 100).round(2), afford=((1 - S8.vwap) * 100).round(2))
         print("\nevery sized trade (predicted loss %, cautious loss %, what the price affords %):")
         print(show8[["cell", "event", "dow", "market", "entry", "hrs", "pct", "z_left", "r24", "p_hat", "cautious", "afford", "vwap", "target", "usd", "win", "net"]].to_string(index=False))
-        if len(S7): pd.concat([S7, S8[[c_ for c_ in S7.columns if c_ in S8.columns]]], ignore_index=True).to_pickle(os.path.join(a.data_dir, "c11_trades.pkl"))
+    return S8
+S8 = S9 = pd.DataFrame()
+if MODEL:
+    S8 = sized_section(MODEL, sized_cand, "sized", f"\n=== 8. SIZED STRATEGY (model frozen on {MODEL['fitted_on']}; days after that are out of sample) ===")
 else:
     print(f"\n(section 8 skipped: no model file at {a.model} — run c18_sizing.py --save-model {a.model})")
+if MODEL_IV:
+    S9 = sized_section(MODEL_IV, sized_cand_iv, "sized_iv", f"\n=== 9. SIZED STRATEGY, TYPICAL MOVE FROM THE OPTIONS (candidate frozen 2026-12-08, fitted on {MODEL_IV['fitted_on']}; event-days after 2026-12-08 are out of sample) ===\n"
+                       "Same rules as section 8 with one change: a 'typical move' is Deribit's 30-day implied volatility (DVOL, last hourly close known at the snapshot) instead of the past 30 days of realized moves.",
+                       others=[("sized, section 8", S8)])
+    if len(S9):
+        fwd = S9.dropna(subset=["pnl"]); fwd = fwd[fwd.event > "2026-12-08"]; f8 = S8.dropna(subset=["pnl"]) if len(S8) else S8; f8 = f8[f8.event > "2026-12-08"] if len(f8) else f8
+        line = lambda x_: f"{len(x_)} trades, {int((x_.win == 0).sum())} losses, ${x_.usd.sum():,.0f} staked, net ${(x_.pnl.sum() - x_.fee.sum()):,.0f}" if len(x_) else "no resolved trades yet"
+        print(f"\nforward only (event-days after 2026-12-08): section 9: {line(fwd)}   |   section 8 on the same days: {line(f8)}")
+else:
+    print(f"\n(section 9 skipped: no model file at {a.model_iv} — run c28_regime_study.py --save-model {a.model_iv})")
+if len(S7) and (len(S8) or len(S9)):
+    pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9) if len(x_)], ignore_index=True).to_pickle(os.path.join(a.data_dir, "c11_trades.pkl"))
 
 pend = t[t.pnl.isna()]
 if len(pend): print("\npending (not yet resolved in the fills DBs):"); print(pend[["cell", "event", "market", "entry", "vwap", "usd"]].round(4).to_string(index=False))
