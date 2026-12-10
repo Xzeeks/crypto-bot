@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """c20_maker_sim.py — resting-order (maker) simulation of the shadow rules, next to the taker entry of c11 section 7.
 
-    python research/scripts/c20_maker_sim.py research/data/books.sqlite [--data-dir research/data] [--cap 5000] [--every 120]
+    python research/scripts/c20_maker_sim.py research/data/books.sqlite [--data-dir research/data] [--cap 250] [--every 120]
 
 Same four rules, same filters (none / v1 / v2 / v3), same $ cap per rule per event-day as c11 section 7. The only change is HOW
 the trade is entered:
@@ -35,7 +35,7 @@ import duckdb, numpy as np, pandas as pd
 pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40); pd.set_option("display.max_rows", 400)
 NY = ZoneInfo("America/New_York"); EPS = 1e-9
 ap = argparse.ArgumentParser()
-ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=5000)
+ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=250)
 ap.add_argument("--fee-rate", type=float, default=0.01, help="taker fee rate (taker column only): fee = shares x rate x price x (1 - price)")
 ap.add_argument("--out", default=None, help="pickle of every simulated position (default <data-dir>/c20_maker.pkl)")
 ap.add_argument("--every", type=int, default=0, help="use at most one snapshot per this many seconds (0 = all). The logger ran at 120s to 2026-11-29 12:00 UTC "

@@ -35,8 +35,8 @@ from optlib import vol_clock, load_smiles, total_var, p_touch, load_quote_smiles
 pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40); pd.set_option("display.max_rows", 400)
 NY = ZoneInfo("America/New_York"); EPS = 1e-9
 ap = argparse.ArgumentParser()
-ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=5000)
-ap.add_argument("--buy-cap", type=float, default=1000); ap.add_argument("--fee-rate", type=float, default=0.01)
+ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=250)
+ap.add_argument("--buy-cap", type=float, default=50); ap.add_argument("--fee-rate", type=float, default=0.01)
 ap.add_argument("--edge", type=float, default=0.005, help="sell rules: options fair value of No minus the No price must be at least this")
 ap.add_argument("--buy-gap", type=float, default=0.05, help="buyOpt: option touch probability minus the Yes offer must be at least this")
 ap.add_argument("--frozen", default="2026-11-29", help="event-days after this date are out of sample")

@@ -22,12 +22,16 @@ import duckdb, numpy as np, pandas as pd
 pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40); pd.set_option("display.max_rows", 400)
 NY = ZoneInfo("America/New_York"); EPS = 1e-9
 ap = argparse.ArgumentParser()
-ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=5000)
+ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=None, help="flat books: most staked per rule per asset per event-day ($). Default: a quarter of --bankroll")
+ap.add_argument("--bankroll", type=float, default=1000, help="capital put on the platform ($), fixed (profits are not re-staked). Since 2026-12-10 the whole review is scaled to this: flat cap = 25%% of it per rule per asset per day; "
+                "sized books (sections 8-9) use it in place of the model file's bankroll, with the day budget and trade cap kept at the same shares of it (10%% and 7.5%%). Use --bankroll 20000 for the earlier scale.")
+ap.add_argument("--min-trade", type=float, default=5, help="sized books skip a trade smaller than this ($)")
 ap.add_argument("--trades", action="store_true", help="also print every individual trade")
 ap.add_argument("--fee-rate", type=float, default=0.01, help="Polymarket taker fee rate for these markets: fee = shares x rate x price x (1 - price). 0.01 = 'Crypto, all other markets' in the fee table as of 2026-11-28")
 ap.add_argument("--model-iv", default="research/c28_model.json", help="frozen implied-vol version of the sizing model from c28_regime_study.py --save-model (section 9)")
 ap.add_argument("--model", default="research/c18_model.json", help="frozen loss-probability model and sizing settings from c18_sizing.py --save-model (section 8)")
 a = ap.parse_args()
+if a.cap is None: a.cap = 0.25 * a.bankroll
 MODEL = json.load(open(a.model)) if os.path.exists(a.model) else None
 MODEL_IV = json.load(open(a.model_iv)) if os.path.exists(a.model_iv) else None
 def load_dvol(asset):
@@ -274,7 +278,7 @@ def keep_v3(r):
     return not ((code == "sellDn" and r.dow == "Sun") or (code == "sellUp" and r.dow == "Mon"))
 t["keep3"] = t.apply(keep_v3, axis=1)
 res = t.dropna(subset=["pnl"])
-print(f"##### shadow review: {len(days)} event-days logged ({days[0]} .. {days[-1]}), cap ${a.cap:,.0f} per cell per day, taker paper\n")
+print(f"##### shadow review: {len(days)} event-days logged ({days[0]} .. {days[-1]}), capital ${a.bankroll:,.0f}, cap ${a.cap:,.0f} per cell per day, taker paper\n")
 print("touch-ladder snapshots left out because the barrier had already been touched (book still up): " + (", ".join(f"{a_} {n_:,} on {m_} barriers" for a_, (n_, m_) in stale_n.items()) or "none"))
 
 print("=== 1. per cell ===")
@@ -391,7 +395,7 @@ if len(S7):
 
 # ---------- 8. the sized strategy ----------
 def sized_section(MODEL, sized_cand, sname, head, others=()):
-    BANK, KF, TCAP, DCAP, SAFE = MODEL["bankroll"], MODEL["kelly"], MODEL["trade_cap"], MODEL["bankroll"] * MODEL["day_cap"], MODEL["safety"]
+    BANK, KF, TCAP, DCAP, SAFE = a.bankroll, MODEL["kelly"], MODEL["trade_cap"] * a.bankroll / MODEL["bankroll"], a.bankroll * MODEL["day_cap"], MODEL["safety"]
     print(head)
     print(f"Enter at the first snapshot where filter v1 passes and the price leaves a cautious edge: price < 1 - {SAFE} x predicted loss rate. Stake = {KF} x Kelly share x ${BANK:,.0f},")
     print(f"at most ${TCAP:,.0f} per trade, buying only book levels that still leave a cautious edge. One budget of ${DCAP:,.0f} per event-day across every rule and both assets, spent in time order.")
@@ -405,7 +409,7 @@ def sized_section(MODEL, sized_cand, sname, head, others=()):
         be = 1 - cnd["px"]; target = min(KF * BANK * (be - cnd["L"]) / be, TCAP, left)
         r_ = argparse.Namespace(bids_json=cnd["bids_json"], asks_json=cnd["asks_json"])
         cost, shares = walk(r_, cnd["side"], 1 - cnd["L"] - EPS, target)
-        if cost < 5: continue
+        if cost < a.min_trade: continue
         spent8[cnd["event"]] = spent8.get(cnd["event"], 0.0) + cost
         o = cnd["o"]; win = None if o is None else (o if cnd["side"] == "yes" else 1 - o); vw = cost / shares; tg_ = cnd["tg"]
         sized.append(dict(strategy=sname, cell=cnd["cell"], asset=cnd["asset"], code=cnd["code"], side=cnd["side"], hrs=round(cnd["hrs"], 2), rv=tg_["rv"], event=cnd["event"],
@@ -457,6 +461,26 @@ else:
     print(f"\n(section 9 skipped: no model file at {a.model_iv} — run c28_regime_study.py --save-model {a.model_iv})")
 if len(S7) and (len(S8) or len(S9)):
     pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9) if len(x_)], ignore_index=True).to_pickle(os.path.join(a.data_dir, "c11_trades.pkl"))
+
+# ---------- 10. return on capital ----------
+if len(S7):
+    B = pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9) if len(x_)], ignore_index=True).dropna(subset=["pnl"])
+    B = B[~B.cell.str.endswith("buyT")].copy(); B["net"] = B.pnl - B.fee
+    NAMES = {"none": "no filter", "v1": "v1", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options"}
+    print(f"\n=== 10. RETURN ON CAPITAL (selling rules; capital ${a.bankroll:,.0f}, fixed — profits are not re-staked) ===")
+    print("'on staked' = net / everything staked (edge per $ per trade). 'on capital' = net / the capital, over the whole period, not annualised. Every trade settles within a day, so the capital in use")
+    print("on a day is about that event-day's stake ('largest day'); a book whose largest day is above 100% of capital could not have been run in full on this capital.")
+    alld = sorted(B.event.unique()); rows, run = [], {}
+    for s_, nm in NAMES.items():
+        x = B[B.strategy == s_]
+        if x.empty: continue
+        d = x.groupby("event").agg(net=("net", "sum"), usd=("usd", "sum"))
+        rows.append({"book": nm, "trades": len(x), "losses": int((x.win == 0).sum()), "staked $": round(x.usd.sum()), "net $": round(x.net.sum(), 2), "on staked": f"{x.net.sum() / x.usd.sum():+.1%}",
+                     "on capital": f"{x.net.sum() / a.bankroll:+.1%}", "largest day $": round(d.usd.max()), "largest day % capital": f"{d.usd.max() / a.bankroll:.0%}",
+                     "worst day $": round(d.net.min(), 2), "worst day % capital": f"{d.net.min() / a.bankroll:+.1%}"})
+        run[nm] = (d.net.reindex(alld).fillna(0).cumsum() / a.bankroll * 100).round(2)
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("\nrunning return on capital, % (cumulative net / capital, by event-day):"); print(pd.DataFrame(run).to_string())
 
 pend = t[t.pnl.isna()]
 if len(pend): print("\npending (not yet resolved in the fills DBs):"); print(pend[["cell", "event", "market", "entry", "vwap", "usd"]].round(4).to_string(index=False))
