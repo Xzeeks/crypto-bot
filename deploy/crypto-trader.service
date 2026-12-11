@@ -1,0 +1,15 @@
+[Unit]
+Description=Crypto trader (filter v1 on the daily ladders) - DRY unless /root/crypto-bot/data/trader_mode says live
+After=network-online.target crypto-book-logger.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crypto-bot
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/trader/live_trader.py --books /root/crypto-bot/data/books.sqlite --db /root/crypto-bot/data/trader.sqlite --bankroll 500 --cap 50 --halt-loss 150
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

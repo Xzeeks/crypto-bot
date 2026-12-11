@@ -1,0 +1,73 @@
+# Live trader (filter v1, $500 bankroll, $50 cap)
+
+Built 2026-12-11. Nothing here places an order until the two go-live steps at the bottom are done by hand.
+
+## Pieces
+
+| File | What it is |
+|---|---|
+| `trader/core.py` | The rules: bands, windows, filter v1, touched-level guard, book walk, cap per rule per asset per day. No network, no database. |
+| `trader/live_trader.py` | The service. Reads the logger's newest snapshot each minute, asks `core.py` what to buy, writes a ledger, settles from Binance candles, sends Lark alerts. DRY by default. |
+| `trader/queue_schema.py` | The order-queue tables, copied unchanged from the NBA bot. |
+| `trader/replay_check.py` | Proof the rules match the shadow review: every logged tick through `core.py`, compared trade for trade with `c11` section 7. |
+| `trader/sim_check.py` | Runs `live_trader.py` itself over logged history with a simulated clock and a stand-in for the order sidecar. |
+| `deploy/crypto-trader.service` | The trader on the droplet (dry until switched). |
+| `deploy/crypto-clob-executor.service` | A second copy of the NBA bot's TypeScript order sidecar, serving only the crypto queue. Not enabled until go-live. |
+
+## How an order is placed (live mode)
+
+1. A level passes the rules on a fresh snapshot (under 90 seconds old).
+2. The trader writes one row to `clob_orders` in `data/trader.sqlite`: buy the No token (Yes for carry), limit price = the worst book
+   level the rule would take (never above 0.975), size cut so that even a full fill at that price costs no more than planned.
+3. The sidecar signs and posts it (GTC). After 8 seconds the trader asks for whatever has not filled to be cancelled.
+4. The ledger (`positions`) records the real fill and fee. An unfilled order costs nothing and the level is not retried that day.
+5. Settlement is from Binance candles (touch rule; noon close for carry). Polymarket's own resolution is what pays.
+
+## Limits, all enforced in `live_trader.py`
+
+- $50 per rule, per asset, per event-day (`--cap`); six buckets, so $300 a day at most.
+- Never more at stake than $500 less realised losses (`--bankroll`). Profits are not re-staked.
+- No new trades once realised P&L is at or below -$150 (`--halt-loss`), until someone looks.
+- Orders under 5 shares are skipped (Polymarket's minimum).
+- No trade on a snapshot older than 90 seconds, on missing Binance candles, or without the sidecar's heartbeat.
+- `touch /root/crypto-bot/KILL_CRYPTO` stops new orders in both the trader and the sidecar. `rm` it to resume.
+
+## Things the code cannot do for you
+
+- **The wallet is shared with the NBA bot.** Polymarket does not know about the $500: only this ledger does.
+- **Winnings are shares until claimed.** Claim resolved positions on polymarket.com every few days or the cash runs down.
+- **The NBA bot's reconcile only looks at tokens the NBA bot traded,** so crypto positions should not raise its orphan alert. Watch the first days.
+- **Fees:** dry mode assumes 0.01; live fees come from the fills. Compare them after the first live trades.
+
+## Checks to run on the Mac after any change to the rules
+
+    .venv/bin/python trader/replay_check.py research/data/books.sqlite          # after a check-in (needs a current c11_trades.pkl)
+    .venv/bin/python trader/sim_check.py research/data/books.sqlite --start 2026-12-02 --days 8 --live-from 2026-12-05
+
+## Deploy in DRY mode (safe: no order can be placed)
+
+    ssh nba-droplet "cd /root/crypto-bot && git pull -q && cp deploy/crypto-trader.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable -q --now crypto-trader && sleep 10 && systemctl is-active crypto-trader && journalctl -u crypto-trader -n 6 --no-pager"
+
+Lark alerts (optional, do once): put the same JSON the trend-signals bot uses at `/root/.config/crypto_trader/lark.json` on the droplet, then
+
+    ssh nba-droplet "cd /root/crypto-bot && .venv/bin/python trader/live_trader.py --db data/trader.sqlite --test-alert"
+
+Status at any time:
+
+    ssh nba-droplet "cd /root/crypto-bot && .venv/bin/python trader/live_trader.py --db data/trader.sqlite --status"
+
+## Go-live checklist (each step is yours to do)
+
+1. The dry trader has run for some days and its dry trades match the shadow review at check-in.
+2. The wallet holds the cash you mean to use, and resolved NBA positions are claimed.
+3. Start the crypto order sidecar and confirm it is healthy:
+
+       ssh nba-droplet "cp /root/crypto-bot/deploy/crypto-clob-executor.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable -q --now crypto-clob-executor && sleep 10 && systemctl is-active crypto-clob-executor && journalctl -u crypto-clob-executor -n 8 --no-pager"
+
+4. Switch the trader to live:
+
+       ssh nba-droplet "echo live > /root/crypto-bot/data/trader_mode"
+
+5. Watch the first order end to end (Lark alert, `--status`, and the position on polymarket.com).
+
+Back to dry: `ssh nba-droplet "rm /root/crypto-bot/data/trader_mode"`. Stop everything now: `ssh nba-droplet "touch /root/crypto-bot/KILL_CRYPTO"`.

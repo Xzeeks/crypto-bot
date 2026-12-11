@@ -1,0 +1,30 @@
+[Unit]
+Description=Crypto trader - Polymarket order sidecar (the NBA bot's clob-ts code, with the crypto trader's own queue)
+# DO NOT enable this until go-live. With it stopped, no order can reach Polymarket whatever the trader's mode.
+# It runs the NBA bot's sidecar code and reads the NBA bot's .env (same wallet), but only serves the queue in
+# /root/crypto-bot/data/trader.sqlite. The NBA bot's own sidecar and queue are not touched.
+After=network-online.target crypto-trader.service
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/nba-bot/trader/clob-ts
+Environment="LOG_LEVEL=info"
+Environment="TRADES_DB_PATH=/root/crypto-bot/data/trader.sqlite"
+Environment="KILL_LIVE_PATH=/root/crypto-bot/KILL_CRYPTO"
+Environment="KILL_TRADER_PATH=/root/crypto-bot/KILL_CRYPTO"
+ExecStart=/root/nba-bot/trader/clob-ts/node_modules/.bin/tsx src/server.ts
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=crypto-clob-executor
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

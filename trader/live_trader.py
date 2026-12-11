@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""live_trader.py — runs filter v1 on the live books the droplet's logger records, and (only when switched to live) places real orders.
+
+    python trader/live_trader.py --books /root/crypto-bot/data/books.sqlite --db /root/crypto-bot/data/trader.sqlite
+    python trader/live_trader.py --db ... --status          # print the ledger summary and exit
+    python trader/live_trader.py --db ... --test-alert      # send one test message through Lark and exit
+
+What it does every time the logger writes a new snapshot (once a minute per asset):
+  1. reads that snapshot, asks trader/core.py (the rules, checked against the shadow review by replay_check.py) what to buy;
+  2. DRY mode (the default): writes the order it WOULD have placed to the ledger, filled at the logged book;
+     LIVE mode: puts a limit order, priced at the worst book level the rule would take, into the order queue; the order sidecar
+     (crypto-clob-executor.service, the NBA bot's TypeScript sidecar pointed at this database) signs and posts it. After
+     --fill-wait seconds whatever has not filled is cancelled. The ledger records what really filled.
+  3. settles positions from Binance candles (touch rule / noon close), keeps running P&L, and sends alerts.
+
+LIVE is on only while the file given by --mode-file contains the word live. Anything else, or no file, is DRY.
+    echo live > /root/crypto-bot/data/trader_mode       # go
+    rm /root/crypto-bot/data/trader_mode                # back to dry (open positions are still settled)
+    touch /root/crypto-bot/KILL_CRYPTO                  # stop new orders at once, here and in the sidecar
+
+Limits (all enforced here; the wallet is shared with the NBA bot, so nothing on Polymarket enforces them):
+  --cap          $ per rule, per asset, per event-day                      (default 50)
+  --bankroll     never more than this at stake, net of realised losses     (default 500)
+  --halt-loss    stop opening trades once realised P&L is at or below -this (default 150)
+  --min-shares   Polymarket rejects orders under 5 shares                  (default 5)
+Winning shares become cash only when they are claimed on polymarket.com; the trader cannot do that.
+This program never sees the wallet key: only the sidecar reads the NBA bot's .env.
+"""
+import argparse, json, logging, math, os, sqlite3, sys, time
+from datetime import datetime, timedelta, timezone
+import requests
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader.core import Engine, NY, SHORT, midnight, window_end
+from trader import queue_schema
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--books", default="/root/crypto-bot/data/books.sqlite"); ap.add_argument("--db", default="/root/crypto-bot/data/trader.sqlite")
+ap.add_argument("--mode-file", default="/root/crypto-bot/data/trader_mode"); ap.add_argument("--kill-file", default="/root/crypto-bot/KILL_CRYPTO")
+ap.add_argument("--lark", default=os.path.expanduser("~/.config/crypto_trader/lark.json"))
+ap.add_argument("--assets", default="ethereum,bitcoin"); ap.add_argument("--cap", type=float, default=50); ap.add_argument("--bankroll", type=float, default=500)
+ap.add_argument("--halt-loss", type=float, default=150); ap.add_argument("--min-shares", type=float, default=5); ap.add_argument("--fee-rate", type=float, default=0.01, help="dry mode only; live fees come from the fills")
+ap.add_argument("--fill-wait", type=float, default=8, help="seconds to leave a live order on the book before cancelling the rest")
+ap.add_argument("--max-tick-age", type=float, default=90, help="ignore a logger snapshot older than this many seconds")
+ap.add_argument("--status", action="store_true"); ap.add_argument("--test-alert", action="store_true")
+a = ap.parse_args()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"); log = logging.getLogger("trader")
+BINANCE = "https://data-api.binance.vision/api/v3/klines"; SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT"}
+ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"
+now = lambda: time.time()
+iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+nyt = lambda t: datetime.fromtimestamp(t, NY).strftime("%m-%d %H:%M")
+
+
+# ---------- alerts ----------
+class Lark:
+    def __init__(self, path): self.path, self.tok, self.tok_t, self.last = path, None, 0, {}
+    def send(self, text, key=None, every=3600):
+        """key: repeat the same kind of alert at most once per `every` seconds."""
+        log.info("ALERT %s", text.replace("\n", " | "))
+        if key is not None:
+            if now() - self.last.get(key, 0) < every: return
+            self.last[key] = now()
+        if not os.path.exists(self.path): return
+        try:
+            cfg = json.load(open(self.path)); base = cfg.get("base_url", "https://open.feishu.cn").rstrip("/")
+            kind = next(k for k in ("open_id", "user_id", "email") if cfg.get(k))
+            if self.tok is None or now() - self.tok_t > 5400:
+                r = requests.post(base + "/open-apis/auth/v3/tenant_access_token/internal", json={"app_id": cfg["app_id"], "app_secret": cfg["app_secret"]}, timeout=20).json()
+                if r.get("code", 0) != 0: raise RuntimeError(f"auth code={r.get('code')} msg={r.get('msg')}")
+                self.tok, self.tok_t = r["tenant_access_token"], now()
+            j = requests.post(base + f"/open-apis/im/v1/messages?receive_id_type={kind}", headers={"Authorization": "Bearer " + self.tok},
+                              json={"receive_id": cfg[kind], "msg_type": "text", "content": json.dumps({"text": "[crypto trader] " + text})}, timeout=20).json()
+            if j.get("code", 0) != 0: raise RuntimeError(f"send code={j.get('code')} msg={j.get('msg')}")
+        except Exception as e:
+            log.warning("lark alert failed: %s", e)
+ALERT = Lark(a.lark)
+
+
+# ---------- prices: Binance 1m candles ----------
+class Candles:
+    def __init__(self): self.k = {s: {} for s in ASSETS}; self.dc = {s: {} for s in ASSETS}
+    def _get(self, asset, start, limit=1000):
+        r = requests.get(BINANCE, params={"symbol": SYMBOL[asset], "interval": "1m", "startTime": int(start) * 1000, "limit": limit}, timeout=15); r.raise_for_status()
+        return [(int(x[0]) // 1000, float(x[2]), float(x[3]), float(x[4])) for x in r.json()]
+    def ensure(self, asset, t0, t1):
+        """Make sure every finished minute in [t0, t1) is held."""
+        t0 = int(t0) // 60 * 60; k = self.k[asset]; t = t0
+        while t <= t1 - 60:
+            if t in k: t += 60; continue
+            rows = self._get(asset, t)
+            if not rows: break
+            for o, h, l, c in rows:
+                if o + 60 <= now(): k[o] = (h, l, c)
+            if rows[-1][0] <= t: break
+            t = rows[-1][0] if rows[-1][0] + 60 > now() else rows[-1][0] + 60
+    def refresh(self, asset):
+        k = self.k[asset]; t = now()
+        self.ensure(asset, (max(k) + 60) if k else t - 29 * 3600, t)
+        for o in [o for o in k if o < t - 4 * 86400]: del k[o]
+    def fresh(self, asset): k = self.k[asset]; return bool(k) and max(k) >= now() - 240
+    def close_at(self, asset, minute_ts):
+        v = self.k[asset].get(int(minute_ts))
+        if v is None:
+            try: self.ensure(asset, minute_ts, minute_ts + 120); v = self.k[asset].get(int(minute_ts))
+            except Exception as e: log.warning("candle %s %s: %s", asset, minute_ts, e)
+        return None if v is None else v[2]
+    def touch_state(self, asset, direction, strike, ws, ts):
+        """True / False, or None when a finished minute in [ws, ts) is missing."""
+        k = self.k[asset]; t = int(ws) // 60 * 60; end = int(ts) - 60
+        if t < int(ws): t += 60
+        while t <= end:
+            v = k.get(t)
+            if v is None: return None
+            if (direction == "↑" and v[0] >= strike) or (direction == "↓" and v[1] <= strike): return True
+            t += 60
+        return False
+    def touched(self, asset, direction, strike, ws, ts):
+        s = self.touch_state(asset, direction, strike, ws, ts)
+        if s is None: ALERT.send(f"{SHORT[asset]}: a Binance candle is missing, so {direction}{strike:g} is treated as touched (no trade)", key=("gap", asset))
+        return s is not False                                  # unknown counts as touched: no entry on incomplete data
+    def above_avg(self, asset, date):
+        """Day's 00:00 New York price (close of that minute's candle) at or above the average of the last 30 such prices, itself included."""
+        dc = self.dc[asset]; vals = []
+        for i in range(30):
+            d = date - timedelta(days=i)
+            if d not in dc:
+                m = int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp())
+                try: rows = self._get(asset, m, 1)
+                except Exception as e: log.warning("daily close %s %s: %s", asset, d, e); return None
+                if not rows or rows[0][0] != m: return None
+                dc[d] = rows[0][3]
+            vals.append(dc[d])
+        return vals[0] >= sum(vals) / 30
+PRICES = Candles()
+
+
+# ---------- ledger ----------
+db = sqlite3.connect(a.db, timeout=30, isolation_level=None)
+db.execute("PRAGMA journal_mode=WAL"); db.execute("PRAGMA busy_timeout=30000")
+for s in queue_schema.ALL: db.executescript(s)
+db.executescript("""
+CREATE TABLE IF NOT EXISTS positions(id INTEGER PRIMARY KEY AUTOINCREMENT, mode TEXT, code TEXT, asset TEXT, event_date TEXT, direction TEXT, strike REAL, side TEXT, token TEXT,
+    entry_ts INTEGER, spot REAL, r24 REAL, pct REAL, hours REAL, want_cost REAL, want_shares REAL, limit_px REAL, queue_id INTEGER, status TEXT,
+    cost REAL DEFAULT 0, shares REAL DEFAULT 0, avg_px REAL, fee REAL DEFAULT 0, window_start INTEGER, resolve_ts INTEGER, outcome INTEGER, pnl REAL, settled_ts INTEGER, note TEXT);
+CREATE TABLE IF NOT EXISTS events(ts TEXT, kind TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+""")
+def event(kind, **d): db.execute("INSERT INTO events VALUES (?,?,?)", (iso(), kind, json.dumps(d, default=str)))
+def kv_get(k, default=None):
+    r = db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone(); return default if r is None else r[0]
+def kv_set(k, v): db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+def realised(mode): return db.execute("SELECT COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome IS NOT NULL", (mode,)).fetchone()[0]
+def open_cost(mode): return db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode=? AND outcome IS NULL AND status IN ('working','filled','dry')", (mode,)).fetchone()[0]
+def summary(mode):
+    n, w, l, st, pnl = db.execute("SELECT COUNT(*), SUM(outcome=1), SUM(outcome=0), COALESCE(SUM(cost),0), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND cost>0 AND outcome IS NOT NULL", (mode,)).fetchone()
+    o, oc = db.execute("SELECT COUNT(*), COALESCE(SUM(cost),0) FROM positions WHERE mode=? AND cost>0 AND outcome IS NULL", (mode,)).fetchone()
+    return f"{mode.upper()}: {n} settled ({w or 0} won, {l or 0} lost), staked ${st:,.2f}, net ${pnl:+,.2f}; open {o} (${oc:,.2f})"
+
+if a.status:
+    for m_ in ("live", "dry"): print(summary(m_))
+    for r in db.execute("SELECT mode, code, asset, event_date, direction, strike, status, ROUND(cost,2), ROUND(avg_px,4), outcome, ROUND(pnl,2), note FROM positions ORDER BY id DESC LIMIT 25"): print(r)
+    sys.exit(0)
+if a.test_alert:
+    if not os.path.exists(a.lark): sys.exit(f"no Lark config at {a.lark}: alerts go to the log only until it is there")
+    ALERT.send("test alert: the Lark link works"); print("sent (check Lark; a failure is logged above)"); sys.exit(0)
+
+
+def get_mode():
+    try: return "live" if open(a.mode_file).read().strip().lower() == "live" else "dry"
+    except OSError: return "dry"
+
+def make_engine(mode):
+    """Rebuild what has been entered, and how much of each cap is used, from this mode's ledger rows (last three event-days)."""
+    e = Engine(PRICES, a.cap, a.min_shares); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
+    for code, asset, ed, d, k, st, cost, want in db.execute("SELECT code, asset, event_date, direction, strike, status, cost, want_cost FROM positions WHERE mode=? AND event_date>=?", (mode, since)):
+        e.seen.add((code, asset, ed, d, float(k))); ck = (code, asset, ed); e.spent[ck] = e.spent.get(ck, 0.0) + (want if st == "working" else (cost or 0.0))
+    return e
+
+def sidecar_alive():
+    r = db.execute("SELECT last_ts FROM clob_executor_heartbeat WHERE id=1").fetchone()
+    try: return (datetime.now(timezone.utc) - datetime.fromisoformat(r[0].replace("Z", "+00:00"))).total_seconds() < 30
+    except Exception: return False
+
+TERMINAL = ("filled", "partially_filled", "canceled", "rejected", "expired")
+def queue_row(qid): return db.execute("SELECT status, COALESCE(filled_size,0), avg_fill_price, COALESCE(fees_paid,0), error_msg FROM clob_orders WHERE id=?", (qid,)).fetchone()
+def wait_terminal(qid, secs):
+    t = now()
+    while now() - t < secs:
+        r = queue_row(qid)
+        if r and r[0] in TERMINAL: return r
+        time.sleep(0.25)
+    return None
+def request_cancel(qid): db.execute("UPDATE clob_orders SET status='cancel_requested' WHERE id=? AND status IN ('posted','partially_filled')", (qid,))
+
+def finalise(pid, row, engine=None, intent=None):
+    """Write a finished order's real fill to the ledger."""
+    status, filled, avg, fees, err = row; cost = filled * (avg or 0.0)
+    db.execute("UPDATE positions SET status=?, cost=?, shares=?, avg_px=?, fee=?, note=? WHERE id=?", ("filled" if filled > 0 else "none", cost, filled, avg, fees, (err or status)[:300], pid))
+    if engine is not None and intent is not None: engine.fill(intent, cost)
+    p = db.execute("SELECT code, asset, direction, strike, event_date, want_cost FROM positions WHERE id=?", (pid,)).fetchone()
+    name = f"{SHORT[p[1]]} {p[0]} {p[2]}{p[3]:g} ({p[4]})"
+    if filled > 0: ALERT.send(f"LIVE order filled: {name}: ${cost:,.2f} at {avg:.4f} (wanted ${p[5]:,.2f}); fee ${fees:.3f}")
+    else: ALERT.send(f"LIVE order not filled: {name}: {status}{(' - ' + err) if err else ''}")
+    event("fill", pid=pid, status=status, filled=filled, avg=avg, fees=fees, err=err)
+
+def place(mode, engine, it):
+    name = f"{it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']})"
+    base = (mode, it["code"], it["asset"], it["event_date"], it["direction"], it["strike"], it["side"], it["token"], it["ts"], it["spot"], it["r24"], it["pct"], it["hours"],
+            it["cost"], it["shares"], it["limit_px"], it["window_start"], it["resolve_ts"])
+    cols = "mode, code, asset, event_date, direction, strike, side, token, entry_ts, spot, r24, pct, hours, want_cost, want_shares, limit_px, window_start, resolve_ts"
+    if mode == "dry":
+        fee = it["shares"] * a.fee_rate * it["vwap"] * (1 - it["vwap"])
+        db.execute(f"INSERT INTO positions({cols}, status, cost, shares, avg_px, fee) VALUES ({','.join('?' * 18)}, 'dry', ?, ?, ?, ?)", base + (it["cost"], it["shares"], it["vwap"], fee))
+        log.info("DRY would buy %s: $%.2f at %.4f (limit %.4f)", name, it["cost"], it["vwap"], it["limit_px"]); event("dry_order", **{k: it[k] for k in ("cell", "event_date", "direction", "strike", "cost", "vwap", "limit_px", "r24")})
+        return
+    # every share is ordered at the worst price the rule would pay, so size it to cost no more than the planned dollars even if all of it fills there
+    size = math.floor(min(it["shares"], it["cost"] / it["limit_px"]) * 100 + 1e-9) / 100
+    if not it["token"] or size < a.min_shares:
+        engine.fill(it, 0.0); event("skip", why="no token or under minimum size", cell=it["cell"], strike=it["strike"], shares=it["shares"]); return
+    cur = db.execute("INSERT INTO clob_orders(espn_game_id, strategy_name, tier, side, token_id, price, size, order_type, expires_at, intent_ts, status) VALUES (?, ?, NULL, 'buy', ?, ?, ?, 'GTC', NULL, ?, 'pending')",
+                     (f"crypto:{it['asset']}:{it['event_date']}:{it['code']}:{it['direction']}{it['strike']:g}", STRATEGY, it["token"], it["limit_px"], size, iso()))
+    qid = cur.lastrowid
+    pid = db.execute(f"INSERT INTO positions({cols}, queue_id, status) VALUES ({','.join('?' * 18)}, ?, 'working')", base + (qid,)).lastrowid
+    log.info("LIVE order queued %s: %.2f shares at limit %.4f (about $%.2f), queue row %s", name, size, it["limit_px"], it["cost"], qid); event("live_order", pid=pid, qid=qid, cell=it["cell"], strike=it["strike"], size=size, limit=it["limit_px"])
+    row = wait_terminal(qid, a.fill_wait)
+    if row is None:
+        request_cancel(qid); row = wait_terminal(qid, 10)
+    if row is None:
+        ALERT.send(f"LIVE order still open after cancel request: {name}, queue row {qid}. It will be checked again every minute."); return
+    finalise(pid, row, engine, it)
+
+def sweep_working(engine):
+    """Orders that were not finished when place() returned: ask again for the cancel, and book them once the sidecar reports the end."""
+    for pid, qid, ts in db.execute("SELECT id, queue_id, entry_ts FROM positions WHERE status='working'").fetchall():
+        row = queue_row(qid)
+        if row and row[0] in TERMINAL:
+            finalise(pid, row)
+            if engine is not None: engine.spent.clear(); engine.spent.update(make_engine("live").spent)
+        else:
+            request_cancel(qid)
+            if now() - ts > 300: ALERT.send(f"LIVE order (queue row {qid}) has been unfinished for over 5 minutes: check the sidecar", key=("stuck", qid))
+
+def settle():
+    for pid, mode, code, asset, ed, d, k, side, cost, shares, fee, ws, rts in db.execute(
+            "SELECT id, mode, code, asset, event_date, direction, strike, side, cost, shares, fee, window_start, resolve_ts FROM positions WHERE outcome IS NULL AND status IN ('filled','dry') AND cost>0").fetchall():
+        t = now(); win = None
+        if code == "carry":
+            if t < rts + 90: continue
+            c = PRICES.close_at(asset, rts - 60)
+            if c is None: continue
+            win = c > k                                           # the candle that closes at noon ET; Polymarket's own resolution is final
+        else:
+            we = window_end(ed); PRICES.ensure(asset, ws, min(t, we))
+            s = PRICES.touch_state(asset, d, k, ws, min(t, we))
+            if s is True: win = False
+            elif s is False and t >= we + 120: win = True
+            else: continue
+        pnl = (shares - cost - fee) if win else (-cost - fee)
+        db.execute("UPDATE positions SET outcome=?, pnl=?, settled_ts=? WHERE id=?", (1 if win else 0, pnl, int(t), pid)); event("settle", pid=pid, win=win, pnl=pnl)
+        msg = f"{mode.upper()} {'WON' if win else 'LOST'}: {SHORT[asset]} {code} {d}{k:g} ({ed}): ${pnl:+,.2f} on ${cost:,.2f}. {summary(mode)}"
+        if mode == "live" or not win: ALERT.send(msg + ("\nWinning shares turn into cash only after you claim them on polymarket.com." if mode == "live" and win else ""))
+        else: log.info(msg)
+
+
+def latest_tick(books, asset):
+    """Newest snapshot time for the asset (both ladders are written with one timestamp per asset per tick)."""
+    return max((books.execute("SELECT MAX(ts) FROM books WHERE family=? AND asset=? AND ts<=?", (f, asset, int(now()))).fetchone()[0] or 0) for f in ("hit", "above")) or None
+
+def step(st):
+    """One pass: mode and kill checks, unfinished orders, each asset's newest snapshot, settlement, daily summary."""
+    books = st["books"]; m = get_mode()
+    if m != st["mode"]:
+        st["mode"] = m; st["engine"] = make_engine(m); ALERT.send(f"mode changed to {m.upper()}. {summary(m)}"); event("mode", mode=m)
+    mode, engine = st["mode"], st["engine"]
+    killed = os.path.exists(a.kill_file)
+    if killed: ALERT.send(f"kill file present ({a.kill_file}): no new orders", key="kill", every=6 * 3600)
+    sweep_working(engine if mode == "live" else None)
+    for asset in ASSETS:
+        ts = latest_tick(books, asset)
+        if ts is None or ts <= st["last_tick"][asset]:
+            if ts is not None and now() - ts > 600: ALERT.send(f"no new {SHORT[asset]} book snapshot for 10 minutes: is the logger running?", key=("stale", asset))
+            continue
+        st["last_tick"][asset] = ts
+        if now() - ts > a.max_tick_age: continue                          # old snapshot (start-up, or the logger was behind): never trade on it
+        PRICES.refresh(asset)
+        if not PRICES.fresh(asset): ALERT.send(f"{SHORT[asset]}: Binance candles are behind; skipping this minute", key=("candles", asset)); continue
+        cur = books.execute("""SELECT b.family, b.event_date, b.direction, b.strike, b.resolve_ts, b.spot, b.best_bid, b.best_ask, b.bids_json, b.asks_json, m.yes_token, m.no_token, m.created_ts
+                               FROM books b JOIN markets m ON m.family=b.family AND m.asset=b.asset AND m.event_date=b.event_date AND m.direction=b.direction AND m.strike=b.strike
+                               WHERE b.asset=? AND b.ts=?""", (asset, ts))
+        names = [c[0] for c in cur.description]; rows = [dict(zip(names, r)) for r in cur.fetchall()]
+        for r in rows: r["window_start"] = max(midnight(r["event_date"]), r.pop("created_ts") or 0)
+        if killed: continue
+        if realised(mode) <= -a.halt_loss:
+            ALERT.send(f"HALTED: realised P&L ${realised(mode):+,.2f} is at or below -${a.halt_loss:g}. No new {mode} trades until this is reviewed.", key=("halt", mode), every=12 * 3600); continue
+        if mode == "live" and not sidecar_alive():
+            ALERT.send("the order sidecar's heartbeat is stale: no live orders are being placed", key="sidecar"); continue
+        for it in engine.candidates(asset, rows, ts):
+            avail = a.bankroll + min(0.0, realised(mode)) - open_cost(mode)
+            if it["cost"] > avail + 1e-6:
+                engine.fill(it, 0.0); ALERT.send(f"skipped {it['cell']} {it['direction']}{it['strike']:g}: ${it['cost']:.2f} wanted but only ${avail:.2f} of the bankroll is free", key=("bankroll", it["cell"])); continue
+            place(mode, engine, it)
+    for asset in ASSETS:
+        if not PRICES.k[asset]: PRICES.refresh(asset)
+    settle()
+    day = datetime.fromtimestamp(now(), NY).date()
+    if st["last_day"] is not None and day != st["last_day"]: ALERT.send(f"daily summary for {st['last_day']}:\n{summary('live')}\n{summary('dry')}")
+    st["last_day"] = day; kv_set("heartbeat", iso())
+
+def start():
+    mode = get_mode()
+    st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, last_day=None, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
+    ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}, halt at -${a.halt_loss:g}.\n{summary('live')}\n{summary('dry')}")
+    return st
+
+def main():
+    st = start()
+    while True:
+        try: step(st)
+        except Exception as e:
+            log.exception("loop error"); ALERT.send(f"error in the trader loop: {type(e).__name__}: {e}", key=("err", type(e).__name__))
+        time.sleep(5)
+
+if __name__ == "__main__":
+    main()
