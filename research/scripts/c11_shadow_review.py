@@ -52,6 +52,9 @@ CELLS = [
     dict(code="sellUp", fam="hit",   side="no",  limit=0.975, hours=(3, 9),   pct=(3, 7), dirs="↑"),
     dict(code="buyT",   fam="hit",   side="yes", limit=0.13,  hours=(12, 18), pct=(3, 5), dirs=None),
 ]
+# Late-window candidate (section 11), frozen 2026-12-11 after c29_entry_time.py: touch ladder, either direction, in the last 3 hours, on levels
+# 3 to 6 typical moves away for the time left (any % distance), No at 0.99 or less, with v1's 24h-move condition for that direction.
+LATE = dict(hours=3, z=(3, 6), limit=0.99, frozen="2026-12-11")
 SHORT = {"ethereum": "ETH", "bitcoin": "BTC"}; PRE = {"ethereum": "eth", "bitcoin": "btc"}
 KEYS = ["event_date", "direction", "strike"]
 DOW = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -133,7 +136,7 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 con = sqlite3.connect(a.db)
-trades, makers, days_logged, strat, sized_cand, sized_cand_iv = [], [], set(), [], [], []
+trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows = [], [], set(), [], [], [], []
 stale_n = {}
 for asset in ("ethereum", "bitcoin"):
     K = load_k(asset); RNG = None; DV = load_dvol(asset) if MODEL_IV else None
@@ -252,6 +255,26 @@ for asset in ("ethereum", "bitcoin"):
                 g = g.assign(win=o if c["side"] == "yes" else 1 - o).dropna(subset=["win"])
                 g["usd"] = g["size"] * g.px; g["pnl"] = g["size"] * (g.win - g.px)
                 makers.append(g.assign(cell=name)[["cell", "event_date", "usd", "pnl", "px"]])
+        if fam == "hit" and K is not None:
+            # --- section 11: the late-window candidate. First snapshot per level that meets every condition; the cap is per direction, per asset, per event-day.
+            lq = b[(b.hours > 0) & (b.hours <= LATE["hours"]) & (b.pct > 0) & b.best_bid.notna()]
+            lq = lq[(1 - lq.best_bid) <= LATE["limit"] + EPS].sort_values(["ts", "pct"])
+            seen_l, spent_l = set(), {}
+            for r in lq.itertuples():
+                k_ = (r.event_date, r.direction, r.strike)
+                if k_ in seen_l: continue
+                tg_ = tag(K, "sellUp" if r.direction == "↑" else "sellDn", r.ts, r.event_date, r.spot)
+                if not tg_["keep"] or tg_["rv"] is None or tg_["rv"] <= 0: continue
+                z_ = r.pct / (tg_["rv"] / np.sqrt(365) * np.sqrt(r.hours / 24))
+                if not (LATE["z"][0] <= z_ <= LATE["z"][1]): continue
+                seen_l.add(k_); code_ = "lateUp" if r.direction == "↑" else "lateDn"; ck_ = (code_, r.event_date)
+                cost, shares = walk(r, "no", LATE["limit"], a.cap - spent_l.get(ck_, 0.0))
+                if cost <= 0: continue
+                spent_l[ck_] = spent_l.get(ck_, 0.0) + cost
+                o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else 1 - o; vw = cost / shares
+                late_rows.append(dict(strategy="late", cell=f"{SHORT[asset]} {code_}", asset=asset, code=code_, side="no", hrs=round(r.hours, 2), rv=tg_["rv"], event=r.event_date, market=f"{r.direction}{r.strike:g}",
+                                 entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"), waited_min=0, pct=round(r.pct, 2), z=round(z_, 2), vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), win=win,
+                                 pnl=None if win is None else shares * win - cost, r24=tg_["r24"], trend=tg_["trend"], dow=tg_["dow"]))
 
 t = pd.DataFrame(trades)
 if t.empty: raise SystemExit("no shadow trades found")
@@ -459,14 +482,35 @@ if MODEL_IV:
         print(f"\nforward only (event-days after 2026-12-08): section 9: {line(fwd)}   |   section 8 on the same days: {line(f8)}")
 else:
     print(f"\n(section 9 skipped: no model file at {a.model_iv} — run c28_regime_study.py --save-model {a.model_iv})")
+# ---------- 11. the late-window candidate ----------
+S11 = pd.DataFrame(late_rows)
+print(f"\n=== 11. LATE-WINDOW CANDIDATE (frozen {LATE['frozen']}; event-days after that are out of sample) ===")
+print(f"Touch ladder, either direction: last {LATE['hours']} hours, levels {LATE['z'][0]} to {LATE['z'][1]} typical moves away for the time left (any % distance), No at {LATE['limit']} or less,")
+print(f"v1's 24h-move condition for the direction, never a touched level. Taker, first qualifying snapshot per level, up to ${a.cap:,.0f} per direction per asset per event-day.")
+if S11.empty: print("no late-window trades")
+else:
+    S11.to_pickle(os.path.join(a.data_dir, "c11_late.pkl"))
+    R11 = S11.dropna(subset=["pnl"]).copy(); R11["net"] = R11.pnl - R11.fee; rows = []
+    for cell in sorted(R11.cell.unique()) + ["ALL LATE"]:
+        x = R11 if cell == "ALL LATE" else R11[R11.cell == cell]; d = x.groupby("event").net.sum()
+        rows.append(dict(cell=cell, trades=len(x), losses=int((x.win == 0).sum()), staked=round(x.usd.sum()), avg_price=round(np.average(x.vwap, weights=x.usd), 4), median_pct_away=round(x.pct.median(), 2), median_hrs=round(x.hrs.median(), 2),
+                         net=round(x.net.sum(), 2), roi=f"{x.net.sum() / x.usd.sum():+.1%}", worst_day=round(d.min(), 2), days=x.event.nunique()))
+    print(pd.DataFrame(rows).to_string(index=False))
+    fw = R11[R11.event > LATE["frozen"]]
+    print(f"forward only (event-days after {LATE['frozen']}): " + (f"{len(fw)} trades, {int((fw.win == 0).sum())} losses, ${fw.usd.sum():,.0f} staked, net ${fw.net.sum():,.2f}" if len(fw) else "no resolved trades yet"))
+    print("\nnet and stake by event-day:"); print(R11.groupby("event").agg(net=("net", "sum"), staked=("usd", "sum"), trades=("net", "size")).round(2).to_string())
+    lo_ = R11[R11.win == 0]
+    if len(lo_): print("\nlosing late-window trades:"); print(lo_[["cell", "event", "market", "entry", "hrs", "pct", "z", "vwap", "usd", "net", "r24"]].round(2).to_string(index=False))
+    if a.trades: print("\nevery late-window trade:"); print(S11[["cell", "event", "dow", "market", "entry", "hrs", "pct", "z", "r24", "vwap", "usd", "win"]].round(3).to_string(index=False))
+
 if len(S7) and (len(S8) or len(S9)):
     pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9) if len(x_)], ignore_index=True).to_pickle(os.path.join(a.data_dir, "c11_trades.pkl"))
 
 # ---------- 10. return on capital ----------
 if len(S7):
-    B = pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9) if len(x_)], ignore_index=True).dropna(subset=["pnl"])
+    B = pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9, S11) if len(x_)], ignore_index=True).dropna(subset=["pnl"])
     B = B[~B.cell.str.endswith("buyT")].copy(); B["net"] = B.pnl - B.fee
-    NAMES = {"none": "no filter", "v1": "v1", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options"}
+    NAMES = {"none": "no filter", "v1": "v1", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
     print(f"\n=== 10. RETURN ON CAPITAL (selling rules; capital ${a.bankroll:,.0f}, fixed — profits are not re-staked) ===")
     print("'on staked' = net / everything staked (edge per $ per trade). 'on capital' = net / the capital, over the whole period, not annualised. Every trade settles within a day, so the capital in use")
     print("on a day is about that event-day's stake ('largest day'); a book whose largest day is above 100% of capital could not have been run in full on this capital.")
