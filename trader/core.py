@@ -10,9 +10,12 @@ Rules (filter v1, fixed 2026-11-26), taker entry, one entry per level per event-
   sellDn   touch ladder: buy No on dip levels 4-7% below spot, 2-6h left, No <= 0.975; needs 24h move >= -2%
   sellUp   touch ladder: buy No on reach levels 3-7% above spot, 3-9h left, No <= 0.975; needs 24h move between -4% and +2%
 Never a level that has already been touched (judged from Binance 1m candles that had finished by the snapshot).
+Sell upside stands down on Fed decision days (trader/fed_days.json; decided 2026-12-12 after c33_event_calendar.py: it lost on about
+30% of those days against 9% of others). This is the one place the live book differs from the shadow review's v1, which stays as
+frozen; replay_check.py applies the same exclusion to the shadow's trades before comparing.
 Size: whatever the book offers inside the limit, up to `cap` dollars per rule, per asset, per event-day.
 """
-import json
+import json, os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,6 +26,12 @@ CELLS = [
     dict(code="sellUp", fam="hit",   side="no",  limit=0.975, hours=(3, 9),   pct=(3, 7), dirs="↑"),
 ]
 SHORT = {"ethereum": "ETH", "bitcoin": "BTC"}
+
+
+def load_fed_days(path=None):
+    """Event-days (ISO dates) on which sell upside stands down."""
+    with open(path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fed_days.json")) as fh:
+        return set(json.load(fh)["days"])
 
 
 def window_end(event_date):
@@ -68,8 +77,9 @@ class Engine:
       above_avg(asset, date)                          True/False/None: the day's 00:00 ET price >= its 30-day average
     State (what has been entered, and how much of each cap is used) lives in `seen` and `spent`; the caller restores it after a restart.
     """
-    def __init__(self, prices, cap, min_shares=0.0):
+    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=()):
         self.prices, self.cap, self.min_shares = prices, float(cap), float(min_shares)
+        self.no_sell_up_days = set(no_sell_up_days)   # event-days on which sell upside takes no trade (Fed decision days)
         self.seen = set()          # (code, asset, event_date, direction, strike)
         self.spent = {}            # (code, asset, event_date) -> $ used of the cap
 
@@ -82,6 +92,7 @@ class Engine:
             q = []
             for r in rows:
                 if r["family"] != c["fam"] or (c["dirs"] and r["direction"] != c["dirs"]): continue
+                if c["code"] == "sellUp" and r["event_date"] in self.no_sell_up_days: continue
                 spot = r["spot"]
                 if spot is None or spot <= 0: continue
                 if c["fam"] == "above":

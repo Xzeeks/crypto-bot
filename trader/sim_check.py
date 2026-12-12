@@ -56,7 +56,7 @@ for T in range(t0, t1, 30):
     db.execute("UPDATE clob_executor_heartbeat SET last_ts=? WHERE id=1", (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
     ns["step"](st)
 P = pd.read_sql("SELECT * FROM positions", db); P["market"] = [f"{d}{k:g}" for d, k in zip(P.direction, P.strike)]; P["cell"] = [f"{ns['SHORT'][s]} {c}" for s, c in zip(P.asset, P.code)]
-S = pd.read_pickle(os.path.join(A.data_dir, "c11_trades.pkl")); S = S[(S.strategy == "v1") & (S.code != "buyT")]
+S = pd.read_pickle(os.path.join(A.data_dir, "c11_trades.pkl")); S = S[(S.strategy == "v1") & (S.code != "buyT")]; S = S[~((S.code == "sellUp") & S.event.isin(ns["FED"]))]      # the live book takes no sell-upside on Fed decision days
 ok = True
 def check(name, cond, detail=""):
     global ok; ok &= bool(cond); print(("PASS  " if cond else "FAIL  ") + name + (f"  [{detail}]" if detail else ""))

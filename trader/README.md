@@ -30,6 +30,8 @@ Built 2026-12-11. Nothing here places an order until the two go-live steps at th
 - No new trades once realised P&L is at or below -$150 (`--halt-loss`), until someone looks.
 - Orders under 5 shares are skipped (Polymarket's minimum).
 - No trade on a snapshot older than 90 seconds, on missing Binance candles, or without the sidecar's heartbeat.
+- Sell-upside takes no trades on Fed decision days (`trader/fed_days.json`; add each new year's dates when the Fed publishes them).
+  This is the live book's one difference from the shadow review's v1; the review shows it as "v1, live rule" in section 10.
 - `touch /root/crypto-bot/KILL_CRYPTO` stops new orders in both the trader and the sidecar. `rm` it to resume.
 
 ## Things the code cannot do for you

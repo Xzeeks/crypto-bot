@@ -510,10 +510,15 @@ if len(S7) and (len(S8) or len(S9)):
 if len(S7):
     B = pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9, S11) if len(x_)], ignore_index=True).dropna(subset=["pnl"])
     B = B[~B.cell.str.endswith("buyT")].copy(); B["net"] = B.pnl - B.fee
-    NAMES = {"none": "no filter", "v1": "v1", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
+    # the live book's rule (trader/core.py): v1 with no sell-upside on Fed decision days. Each rule has its own daily cap, so dropping those trades changes no other trade.
+    fed_p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "trader", "fed_days.json")
+    FED = set(json.load(open(fed_p))["days"]) if os.path.exists(fed_p) else set()
+    vf = B[(B.strategy == "v1") & ~((B.code == "sellUp") & B.event.isin(FED))].assign(strategy="v1_fed"); B = pd.concat([B, vf], ignore_index=True)
+    NAMES = {"none": "no filter", "v1": "v1", "v1_fed": "v1, live rule", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
     print(f"\n=== 10. RETURN ON CAPITAL (selling rules; capital ${a.bankroll:,.0f}, fixed — profits are not re-staked) ===")
     print("'on staked' = net / everything staked (edge per $ per trade). 'on capital' = net / the capital, over the whole period, not annualised. Every trade settles within a day, so the capital in use")
     print("on a day is about that event-day's stake ('largest day'); a book whose largest day is above 100% of capital could not have been run in full on this capital.")
+    print("'v1, live rule' = v1 with no sell-upside on Fed decision days (trader/fed_days.json): what the live trader runs since 2026-12-12. v1 itself stays as frozen.")
     alld = sorted(B.event.unique()); rows, run = [], {}
     for s_, nm in NAMES.items():
         x = B[B.strategy == s_]

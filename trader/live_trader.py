@@ -18,6 +18,7 @@ LIVE is on only while the file given by --mode-file contains the word live. Anyt
     rm /root/crypto-bot/data/trader_mode                # back to dry (open positions are still settled)
     touch /root/crypto-bot/KILL_CRYPTO                  # stop new orders at once, here and in the sidecar
 
+Sell-upside takes no trades on Fed decision days (trader/fed_days.json).
 Limits (all enforced here; the wallet is shared with the NBA bot, so nothing on Polymarket enforces them):
   --cap          $ per rule, per asset, per event-day                      (default 50)
   --bankroll     never more than this at stake, net of realised losses     (default 500)
@@ -30,7 +31,7 @@ import argparse, json, logging, math, os, sqlite3, sys, time
 from datetime import datetime, timedelta, timezone
 import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from trader.core import Engine, NY, SHORT, midnight, window_end
+from trader.core import Engine, NY, SHORT, load_fed_days, midnight, window_end
 from trader import queue_schema
 
 ap = argparse.ArgumentParser()
@@ -45,7 +46,7 @@ ap.add_argument("--status", action="store_true"); ap.add_argument("--test-alert"
 a = ap.parse_args()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"); log = logging.getLogger("trader")
 BINANCE = "https://data-api.binance.vision/api/v3/klines"; SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT"}
-ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"
+ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"; FED = load_fed_days()
 now = lambda: time.time()
 iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
 nyt = lambda t: datetime.fromtimestamp(t, NY).strftime("%m-%d %H:%M")
@@ -177,7 +178,7 @@ def get_mode():
 
 def make_engine(mode):
     """Rebuild what has been entered, and how much of each cap is used, from this mode's ledger rows (last three event-days)."""
-    e = Engine(PRICES, a.cap, a.min_shares); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
+    e = Engine(PRICES, a.cap, a.min_shares, FED); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
     for code, asset, ed, d, k, st, cost, want in db.execute("SELECT code, asset, event_date, direction, strike, status, cost, want_cost FROM positions WHERE mode=? AND event_date>=?", (mode, since)):
         e.seen.add((code, asset, ed, d, float(k))); ck = (code, asset, ed); e.spent[ck] = e.spent.get(ck, 0.0) + (want if st == "working" else (cost or 0.0))
     return e
@@ -313,12 +314,18 @@ def step(st):
     if kv_get("summary_day") is None: kv_set("summary_day", done)                 # first start: nothing to report yet
     elif kv_get("summary_day") != done:
         ALERT.send(f"daily summary for {done}:\n{day_line('live', done)}\n{day_line('dry', done)}\nto date:\n{summary('live')}\n{summary('dry')}"); kv_set("summary_day", done)
+    today = datetime.fromtimestamp(now(), NY).date()
+    if today.isoformat() in FED: ALERT.send(f"Fed decision day ({today}): sell-upside takes no trades today", key=("fed", today.isoformat()), every=86400)
+    if not any(d > (today + timedelta(days=45)).isoformat() for d in FED):
+        ALERT.send("the list of Fed decision days (trader/fed_days.json) ends within 45 days: add the next year's dates", key="fed_list", every=7 * 86400)
     kv_set("heartbeat", iso())
 
 def start():
     mode = get_mode()
     st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
-    ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}, halt at -${a.halt_loss:g}.\n{summary('live')}\n{summary('dry')}")
+    today = datetime.fromtimestamp(now(), NY).date().isoformat(); nxt = min((d for d in FED if d >= today), default=None)
+    ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}, halt at -${a.halt_loss:g}; "
+               f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}).\n{summary('live')}\n{summary('dry')}")
     return st
 
 def main():
