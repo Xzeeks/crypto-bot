@@ -156,6 +156,12 @@ def summary(mode):
     o, oc = db.execute("SELECT COUNT(*), COALESCE(SUM(cost),0) FROM positions WHERE mode=? AND cost>0 AND outcome IS NULL", (mode,)).fetchone()
     return f"{mode.upper()}: {n} settled ({w or 0} won, {l or 0} lost), staked ${st:,.2f}, net ${pnl:+,.2f}; open {o} (${oc:,.2f})"
 
+def day_line(mode, ed):
+    """One event-day's trades in a mode: how many, how they settled, stake and net."""
+    n, w, l, o, st, pnl = db.execute("SELECT COUNT(*), SUM(outcome=1), SUM(outcome=0), SUM(outcome IS NULL), COALESCE(SUM(cost),0), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND event_date=? AND cost>0", (mode, ed)).fetchone()
+    if not n: return f"{mode.upper()}: no trades"
+    return f"{mode.upper()}: {n} trade{'' if n == 1 else 's'} ({w or 0} won, {l or 0} lost" + (f", {o} not settled yet" if o else "") + f"), staked ${st:,.2f}, net ${pnl:+,.2f}"
+
 if a.status:
     for m_ in ("live", "dry"): print(summary(m_))
     for r in db.execute("SELECT mode, code, asset, event_date, direction, strike, status, ROUND(cost,2), ROUND(avg_px,4), outcome, ROUND(pnl,2), note FROM positions ORDER BY id DESC LIMIT 25"): print(r)
@@ -302,13 +308,16 @@ def step(st):
     for asset in ASSETS:
         if not PRICES.k[asset]: PRICES.refresh(asset)
     settle()
-    day = datetime.fromtimestamp(now(), NY).date()
-    if st["last_day"] is not None and day != st["last_day"]: ALERT.send(f"daily summary for {st['last_day']}:\n{summary('live')}\n{summary('dry')}")
-    st["last_day"] = day; kv_set("heartbeat", iso())
+    # daily summary at 00:10 New York for the event-day that ended at midnight: by then its touch-ladder trades have settled (they settle at 00:02).
+    done = ((datetime.fromtimestamp(now(), NY) - timedelta(minutes=10)).date() - timedelta(days=1)).isoformat()
+    if kv_get("summary_day") is None: kv_set("summary_day", done)                 # first start: nothing to report yet
+    elif kv_get("summary_day") != done:
+        ALERT.send(f"daily summary for {done}:\n{day_line('live', done)}\n{day_line('dry', done)}\nto date:\n{summary('live')}\n{summary('dry')}"); kv_set("summary_day", done)
+    kv_set("heartbeat", iso())
 
 def start():
     mode = get_mode()
-    st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, last_day=None, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
+    st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
     ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}, halt at -${a.halt_loss:g}.\n{summary('live')}\n{summary('dry')}")
     return st
 

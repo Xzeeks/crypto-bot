@@ -28,7 +28,8 @@ for asset, pre in PRE.items():
     k = pd.concat(parts).drop_duplicates("open_ts").sort_values("open_ts"); K[asset] = (k.open_ts.values.astype("int64"), k.high.values, k.low.values, k.close.values)
 
 sys.argv = ["live_trader.py", "--books", A.db, "--db", os.path.join(TMP, "trader.sqlite"), "--mode-file", os.path.join(TMP, "mode"), "--kill-file", os.path.join(TMP, "KILL"),
-            "--lark", os.path.join(TMP, "none.json"), "--cap", str(A.cap)]
+            "--lark", os.path.join(TMP, "none.json"), "--cap", str(A.cap),
+            "--bankroll", str(A.cap * 6), "--halt-loss", str(A.cap * 6)]      # the bankroll limit must not bind here: the shadow review it is compared with has none
 ns = {"__name__": "sim", "__file__": os.path.join(HERE, "live_trader.py")}
 exec(compile(open(os.path.join(HERE, "live_trader.py")).read(), "live_trader.py", "exec"), ns)
 ns["now"] = lambda: CLOCK[0]; ns["log"].setLevel("WARNING")
