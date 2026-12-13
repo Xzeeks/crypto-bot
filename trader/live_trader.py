@@ -217,7 +217,14 @@ def request_cancel(qid): db.execute("UPDATE clob_orders SET status='cancel_reque
 
 def finalise(pid, row, engine=None, intent=None):
     """Write a finished order's real fill to the ledger."""
-    status, filled, avg, fees, err = row; cost = filled * (avg or 0.0)
+    status, filled, avg, fees, err = row
+    if filled > 0 and not avg:
+        # The sidecar marks an order filled even when its look-up of the fill price failed, leaving the price empty. Book it at the order's limit
+        # (the most it can have cost) so the position is still counted, settled and held against the bankroll, and say so.
+        avg = db.execute("SELECT limit_px FROM positions WHERE id=?", (pid,)).fetchone()[0]; fees = fees or filled * a.fee_rate * avg * (1 - avg)
+        err = ((err + "; ") if err else "") + "fill price not reported by the sidecar: booked at the limit price"
+        ALERT.send(f"LIVE order (queue row of position {pid}) filled but the sidecar did not report the fill price: booked at the limit {avg:.4f}. Check the real price on polymarket.com.")
+    cost = filled * (avg or 0.0)
     db.execute("UPDATE positions SET status=?, cost=?, shares=?, avg_px=?, fee=?, note=? WHERE id=?", ("filled" if filled > 0 else "none", cost, filled, avg, fees, (err or status)[:300], pid))
     if engine is not None and intent is not None: engine.fill(intent, cost)
     p = db.execute("SELECT code, asset, direction, strike, event_date, want_cost FROM positions WHERE id=?", (pid,)).fetchone()
