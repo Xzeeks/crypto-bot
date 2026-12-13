@@ -27,6 +27,7 @@ ap.add_argument("--bankroll", type=float, default=1000, help="capital put on the
                 "sized books (sections 8-9) use it in place of the model file's bankroll, with the day budget and trade cap kept at the same shares of it (10%% and 7.5%%). Use --bankroll 20000 for the earlier scale.")
 ap.add_argument("--min-trade", type=float, default=5, help="sized books skip a trade smaller than this ($)")
 ap.add_argument("--trades", action="store_true", help="also print every individual trade")
+ap.add_argument("--moves-k", type=float, default=None, help="TEST ONLY: run section 13 with another multiple than the frozen one. It rewrites c11_trades.pkl, so rerun without it afterwards.")
 ap.add_argument("--fee-rate", type=float, default=0.01, help="Polymarket taker fee rate for these markets: fee = shares x rate x price x (1 - price). 0.01 = 'Crypto, all other markets' in the fee table as of 2026-11-28")
 ap.add_argument("--model-iv", default="research/c28_model.json", help="frozen implied-vol version of the sizing model from c28_regime_study.py --save-model (section 9)")
 ap.add_argument("--model", default="research/c18_model.json", help="frozen loss-probability model and sizing settings from c18_sizing.py --save-model (section 8)")
@@ -121,7 +122,8 @@ def zscore(code, pct, rv): return pct / (rv / np.sqrt(365) * np.sqrt(H3[code] / 
 # v1 + distance in typical moves (section 13), frozen 2026-12-13 after c37_bull_regime.py and c38_vol_scaled_distance.py, and run by the live trader
 # from the same day (trader/live_rules.json "min_moves"): v1 unchanged, and for the two touch-selling rules the level must also be at least MOVES["k"]
 # typical moves away for the time LEFT at the snapshot (one typical move = rv / sqrt(365), scaled by sqrt(hours left / 24)). It only tightens v1.
-MOVES = dict(k=2.5, frozen="2026-12-13")
+MOVES = dict(k=2.25, frozen="2026-12-13")          # set to 2.25 on the day it was frozen, after 2.0 / 2.25 / 2.5 were compared; no forward day had been seen
+if a.moves_k is not None: MOVES["k"] = a.moves_k
 def moves_left(pct, hours, rv): return pct / (rv / math.sqrt(365) * math.sqrt(hours / 24)) if rv is not None and rv == rv and rv > 0 and hours > 0 else np.nan
 def passes(strategy, code, asset, pct, tg, hours=None):
     if strategy == "none": return True

@@ -7,6 +7,6 @@
  "off": {
   "carry": "Switched off 2026-12-13: no v1 carry trade in the shadow record (price below its 30-day average since the logger started), and a seven-year loss rate (4.8% of days, c37_bull_regime.py) close to what its price pays. Put \"carry\" back in 'rules' once it has earned a record."
  },
- "min_moves": 2.5,
- "min_moves_why": "Added 2026-12-13. One typical move = the past 30 days' daily move (annualised volatility / sqrt(365)), scaled by sqrt(hours left / 24). Over seven years v1's fixed 3% / 4% floors were touched on 18.7% / 10.1% of days when 30-day volatility was above 80, against about 1% / 3% at 2.5 typical moves (c37_bull_regime.py, c38_vol_scaled_distance.py). v1's own bands (3-7% above, 4-7% below) still apply, so this only ever moves a trade further away or later; it never brings one closer."
+ "min_moves": 2.25,
+ "min_moves_why": "Added 2026-12-13 (first deployed at 2.5 for a few hours, set to 2.25 the same day before any live trade). One typical move = the past 30 days' daily move (annualised volatility / sqrt(365)), scaled by sqrt(hours left / 24). Over seven years v1's fixed 3% / 4% floors were touched on 18.7% / 10.1% of days when 30-day volatility was above 80, against about 2% / 3% at 2.25 typical moves (c37_bull_regime.py, c38_vol_scaled_distance.py; thresholds 2.0, 2.25 and 2.5 compared on 2026-12-13). v1's own bands (3-7% above, 4-7% below) still apply, so this only ever moves a trade further away or later; it never brings one closer."
 }

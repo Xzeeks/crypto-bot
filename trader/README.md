@@ -5,8 +5,8 @@
 > live book is down $5 or more overall. The $500 / $50 / -$150 figures below describe the design size; to return to it, change
 > those three numbers in the service file and restart.
 
-> **Distance in typical moves (13 Dec 2026).** `trader/live_rules.json` sets `"min_moves": 2.5`: sell downside and sell upside only take a level
-> that is at least 2.5 typical moves away for the time left (one typical move = the past 30 days' daily move x sqrt(hours left / 24)). v1's own
+> **Distance in typical moves (13 Dec 2026).** `trader/live_rules.json` sets `"min_moves": 2.25`: sell downside and sell upside only take a level
+> that is at least 2.25 typical moves away for the time left (one typical move = the past 30 days' daily move x sqrt(hours left / 24)). v1's own
 > bands still apply, so a trade only ever moves further away or later in the evening. If the 30-day figure cannot be worked out (a Binance daily
 > price is missing) the touch rules take no trade. The shadow review tracks the same rule as section 13 and its "v1, live rule" row; `replay_check.py`
 > and `sim_check.py` compare the trader with it. Remove the `min_moves` line, commit and redeploy to go back to v1's bands alone.
