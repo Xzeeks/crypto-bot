@@ -187,7 +187,7 @@ for asset in ("ethereum", "bitcoin"):
             if q.empty: continue
             name = f"{SHORT[asset]} {c['code']}"
             px_now = q.best_ask if c["side"] == "yes" else 1 - q.best_bid
-            first = q[px_now <= c["limit"] + EPS].sort_values("ts").groupby(KEYS).head(1)
+            first = q[px_now <= c["limit"] + EPS].sort_values(["ts", "pct"]).groupby(KEYS).head(1)          # levels that qualify in the same snapshot: nearest first (pinned 2026-12-13; it was left to the sort before, which is not the same on every machine)
             spent = {}
             for r in first.itertuples():
                 if c["side"] == "yes": lev = [(p, p * z) for p, z in sorted(json.loads(r.asks_json)) if 0 < p <= c["limit"] + EPS]
@@ -230,7 +230,7 @@ for asset in ("ethereum", "bitcoin"):
             # price leaves a positive cautious edge (price < 1 - safety x predicted loss). The fixed 0.975 limit is not used: the model sets the limit.
             if MODEL and c["code"] in MODEL["rules"] and K is not None:
                 if RNG is None: RNG = load_range(asset, b.ts.min())
-                qa = q.assign(px=px_now.values); qa = qa[qa.px.notna() & (qa.px < 0.9995) & (qa.px > 0.5)].sort_values("ts")
+                qa = q.assign(px=px_now.values); qa = qa[qa.px.notna() & (qa.px < 0.9995) & (qa.px > 0.5)].sort_values(["ts", "pct"])          # same pin for the sized books
                 for r in qa.itertuples():
                     tg_ = tag(K, c["code"], r.ts, r.event_date, r.spot)
                     if not tg_["keep"] or tg_["rv"] is None or r.hours <= 0: continue
