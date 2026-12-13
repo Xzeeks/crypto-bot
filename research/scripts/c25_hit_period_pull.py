@@ -5,6 +5,8 @@
     python research/scripts/c25_hit_period_pull.py --asset bitcoin  --period weekly  [--months 14]
     python research/scripts/c25_hit_period_pull.py --asset bitcoin  --period monthly
     python research/scripts/c25_hit_period_pull.py --asset ethereum --period weekly      (and monthly)
+    python research/scripts/c25_hit_period_pull.py --asset solana   --period monthly --page   (also xrp, dogecoin; added 2026-12-13 for c47.
+                                                                 --page finds the events by their names if the series lookup has none)
 
 Output: research/data/<btc|eth>_hit_<weekly|monthly>.duckdb
   events(slug PK, title, period_start, period_end, created_at, closed, volume, n_markets)
@@ -30,7 +32,8 @@ BINANCE = "https://data-api.binance.vision/api/v3/klines"
 NY = ZoneInfo("America/New_York"); NUM_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*([kKmM]\b)?")
 MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
 S = requests.Session(); S.headers["User-Agent"] = "c25-hit-period-pull/0.1"
-PRE = {"ethereum": "eth", "bitcoin": "btc"}
+PRE = {"ethereum": "eth", "bitcoin": "btc", "solana": "sol", "xrp": "xrp", "dogecoin": "doge"}
+SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT", "solana": "SOLUSDT", "xrp": "XRPUSDT", "dogecoin": "DOGEUSDT"}
 
 
 def get(url, params=None, tries=5):
@@ -145,14 +148,14 @@ def fetch_klines(symbol, s, e):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--asset", required=True, choices=["ethereum", "bitcoin"]); ap.add_argument("--period", required=True, choices=["weekly", "monthly"])
+    ap.add_argument("--asset", required=True, choices=sorted(PRE)); ap.add_argument("--period", required=True, choices=["weekly", "monthly"])
     ap.add_argument("--out", default=None); ap.add_argument("--data-dir", default="research/data")
     ap.add_argument("--months", type=int, default=14, help="how far back to look for ended events when paging the tag")
     ap.add_argument("--max-days", type=float, default=45); ap.add_argument("--include-long", action="store_true")
     ap.add_argument("--page", action="store_true", help="also page the crypto tag month by month and merge (checks the series lookup is not missing older events)")
     ap.add_argument("--skip-fills", action="store_true"); ap.add_argument("--list-only", action="store_true", help="find the events and print them; store nothing else")
     a = ap.parse_args()
-    symbol = "ETHUSDT" if a.asset == "ethereum" else "BTCUSDT"
+    symbol = SYMBOL[a.asset]
     out = a.out or os.path.join(a.data_dir, f"{PRE[a.asset]}_hit_{a.period}.duckdb")
     series = f"{a.asset}-hit-price-{a.period}"
     con = duckdb.connect(out)
