@@ -555,12 +555,14 @@ if len(S7):
     # the live book's rule (trader/core.py): v1 with no sell-upside on Fed decision days. Each rule has its own daily cap, so dropping those trades changes no other trade.
     fed_p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "trader", "fed_days.json")
     FED = set(json.load(open(fed_p))["days"]) if os.path.exists(fed_p) else set()
-    vf = B[(B.strategy == "v1") & ~((B.code == "sellUp") & B.event.isin(FED))].assign(strategy="v1_fed"); B = pd.concat([B, vf], ignore_index=True)
+    rules_p = os.path.join(os.path.dirname(fed_p), "live_rules.json"); LIVE_RULES = set(json.load(open(rules_p))["rules"]) if os.path.exists(rules_p) else {"carry", "sellDn", "sellUp"}
+    vf = B[(B.strategy == "v1") & B.code.isin(LIVE_RULES) & ~((B.code == "sellUp") & B.event.isin(FED))].assign(strategy="v1_fed"); B = pd.concat([B, vf], ignore_index=True)
     NAMES = {"none": "no filter", "v1": "v1", "v1_fed": "v1, live rule", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
     print(f"\n=== 10. RETURN ON CAPITAL (selling rules; capital ${a.bankroll:,.0f}, fixed — profits are not re-staked) ===")
     print("'on staked' = net / everything staked (edge per $ per trade). 'on capital' = net / the capital, over the whole period, not annualised. Every trade settles within a day, so the capital in use")
     print("on a day is about that event-day's stake ('largest day'); a book whose largest day is above 100% of capital could not have been run in full on this capital.")
-    print("'v1, live rule' = v1 with no sell-upside on Fed decision days (trader/fed_days.json): what the live trader runs since 2026-12-12. v1 itself stays as frozen.")
+    print("'v1, live rule' = what the live trader runs: v1 with no sell-upside on Fed decision days (trader/fed_days.json, since 2026-12-12) and only the rules listed in")
+    print("trader/live_rules.json (" + ", ".join(sorted(LIVE_RULES)) + "; carry off since 2026-12-13). v1 itself stays as frozen, carry included.")
     alld = sorted(B.event.unique()); rows, run = [], {}
     for s_, nm in NAMES.items():
         x = B[B.strategy == s_]

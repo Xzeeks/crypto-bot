@@ -1,0 +1,5 @@
+{
+ "what": "Which of v1's three rules the live trader runs. A rule left out of 'rules' takes no trade (dry or live); the shadow review still tracks it.",
+ "rules": ["sellDn", "sellUp"],
+ "off": {"carry": "Switched off 2026-12-13: no v1 carry trade in the shadow record (price below its 30-day average since the logger started), and a seven-year loss rate (4.8% of days, c37_bull_regime.py) close to what its price pays. Put \"carry\" back in 'rules' once it has earned a record."}
+}

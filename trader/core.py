@@ -34,6 +34,15 @@ def load_fed_days(path=None):
         return set(json.load(fh)["days"])
 
 
+def load_rules(path=None):
+    """The rule codes the live trader runs (trader/live_rules.json). All of v1's rules if the file is missing."""
+    try:
+        with open(path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_rules.json")) as fh:
+            return set(json.load(fh)["rules"])
+    except FileNotFoundError:
+        return {c["code"] for c in CELLS}
+
+
 def window_end(event_date):
     """Midnight New York at the end of the event day (the touch ladder's window end), as a UTC timestamp."""
     d = datetime.fromisoformat(event_date)
@@ -77,8 +86,9 @@ class Engine:
       above_avg(asset, date)                          True/False/None: the day's 00:00 ET price >= its 30-day average
     State (what has been entered, and how much of each cap is used) lives in `seen` and `spent`; the caller restores it after a restart.
     """
-    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=()):
+    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=(), rules=None):
         self.prices, self.cap, self.min_shares = prices, float(cap), float(min_shares)
+        self.rules = None if rules is None else set(rules)   # rule codes that may trade; None = all of v1's rules
         self.no_sell_up_days = set(no_sell_up_days)   # event-days on which sell upside takes no trade (Fed decision days)
         self.seen = set()          # (code, asset, event_date, direction, strike)
         self.spent = {}            # (code, asset, event_date) -> $ used of the cap
@@ -88,6 +98,7 @@ class Engine:
         -> list of intents for this tick, in the order they must be worked (rule by rule, nearest level first)."""
         out = []
         for c in CELLS:
+            if self.rules is not None and c["code"] not in self.rules: continue
             plo, phi = c["pct"][asset] if isinstance(c["pct"], dict) else c["pct"]
             q = []
             for r in rows:

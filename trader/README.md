@@ -5,6 +5,10 @@
 > live book is down $5 or more overall. The $500 / $50 / -$150 figures below describe the design size; to return to it, change
 > those three numbers in the service file and restart.
 
+> **Carry is off (13 Dec 2026).** `trader/live_rules.json` lists the rules the trader runs: sell downside and sell upside only. Carry has no v1
+> trade in the shadow record and a thin seven-year margin (`research/scripts/c37_bull_regime.py`). To turn it back on, add `"carry"` to `rules`
+> in that file, commit, and redeploy. The shadow review keeps tracking v1 with carry; its "v1, live rule" row follows this file.
+
 Built 2026-12-11. Nothing here places an order until the two go-live steps at the bottom are done by hand.
 
 ## Pieces

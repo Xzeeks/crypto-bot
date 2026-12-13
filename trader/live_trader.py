@@ -31,7 +31,7 @@ import argparse, json, logging, math, os, sqlite3, sys, time
 from datetime import datetime, timedelta, timezone
 import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from trader.core import Engine, NY, SHORT, load_fed_days, midnight, window_end
+from trader.core import CELLS, Engine, NY, SHORT, load_fed_days, load_rules, midnight, window_end
 from trader import queue_schema
 
 ap = argparse.ArgumentParser()
@@ -46,7 +46,7 @@ ap.add_argument("--status", action="store_true"); ap.add_argument("--test-alert"
 a = ap.parse_args()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"); log = logging.getLogger("trader")
 BINANCE = "https://data-api.binance.vision/api/v3/klines"; SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT"}
-ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"; FED = load_fed_days()
+ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"; FED = load_fed_days(); RULES = load_rules(); OFF = [c["code"] for c in CELLS if c["code"] not in RULES]
 now = lambda: time.time()
 iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
 nyt = lambda t: datetime.fromtimestamp(t, NY).strftime("%m-%d %H:%M")
@@ -178,7 +178,7 @@ def get_mode():
 
 def make_engine(mode):
     """Rebuild what has been entered, and how much of each cap is used, from this mode's ledger rows (last three event-days)."""
-    e = Engine(PRICES, a.cap, a.min_shares, FED); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
+    e = Engine(PRICES, a.cap, a.min_shares, FED, RULES); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
     for code, asset, ed, d, k, st, cost, want in db.execute("SELECT code, asset, event_date, direction, strike, status, cost, want_cost FROM positions WHERE mode=? AND event_date>=?", (mode, since)):
         e.seen.add((code, asset, ed, d, float(k))); ck = (code, asset, ed); e.spent[ck] = e.spent.get(ck, 0.0) + (want if st == "working" else (cost or 0.0))
     return e
@@ -325,7 +325,7 @@ def start():
     st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
     today = datetime.fromtimestamp(now(), NY).date().isoformat(); nxt = min((d for d in FED if d >= today), default=None)
     ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}, halt at -${a.halt_loss:g}; "
-               f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}).\n{summary('live')}\n{summary('dry')}")
+               f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}); rules on: {', '.join(sorted(RULES))}" + (f"; OFF: {', '.join(OFF)}" if OFF else "") + f".\n{summary('live')}\n{summary('dry')}")
     return st
 
 def main():
