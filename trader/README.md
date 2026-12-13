@@ -1,5 +1,10 @@
 # Live trader (filter v1, $500 bankroll, $50 cap)
 
+> **Current deployment (13 Dec 2026): $13 starter book.** `deploy/crypto-trader.service` runs `--bankroll 13 --cap 6 --halt-loss 5`:
+> two trades of about $6 at a time (the first two v1 signals; later ones are skipped with an alert), and no new trades once the
+> live book is down $5 or more overall. The $500 / $50 / -$150 figures below describe the design size; to return to it, change
+> those three numbers in the service file and restart.
+
 Built 2026-12-11. Nothing here places an order until the two go-live steps at the bottom are done by hand.
 
 ## Pieces
