@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""period_logger.py — order-book logger for Polymarket's WEEKLY and MONTHLY touch ladders (BTC, ETH).
+"""period_logger.py — order-book logger for Polymarket's WEEKLY and MONTHLY touch ladders (BTC, ETH; SOL and XRP added 2026-12-13 for c49).
 
     python logger/period_logger.py --db /root/crypto-bot/data/books_period.sqlite --assets ethereum,bitcoin --interval 300
     python logger/period_logger.py --db /tmp/x.sqlite --once        # one refresh + one tick, then exit
@@ -28,7 +28,7 @@ import requests
 
 GAMMA = "https://gamma-api.polymarket.com"; CLOB = "https://clob.polymarket.com"
 BINANCE = "https://data-api.binance.vision/api/v3/ticker/price"
-NY = ZoneInfo("America/New_York"); SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT"}
+NY = ZoneInfo("America/New_York"); SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT", "solana": "SOLUSDT", "xrp": "XRPUSDT", "dogecoin": "DOGEUSDT"}
 NUM_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*([kKmM]\b)?")
 log = logging.getLogger("period_logger")
 S = requests.Session(); S.headers["User-Agent"] = "crypto-bot-period-logger/0.1"
@@ -170,6 +170,8 @@ def main():
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     assets = [x.strip() for x in a.assets.split(",") if x.strip()]
+    bad = [x for x in assets if x not in SYMBOL]
+    if bad: raise SystemExit(f"unknown asset(s) {bad}: known are {sorted(SYMBOL)}")
     con = init(a.db)
     log.info("period_logger v2: levels=%d interval=%ds assets=%s", a.levels, a.interval, ",".join(assets))
     last_refresh = 0; miss = {}; dead = set()
