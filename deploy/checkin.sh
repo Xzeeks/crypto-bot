@@ -19,6 +19,7 @@ add "BTC audit"                "$D/c10_btc.txt" "$P $S/c10_logger_audit.py $D/bo
 add "shadow review"            "$D/c11_review.txt" "$P $S/c11_shadow_review.py $D/books.sqlite"
 add "expected value"           "$D/c17_ev.txt" "$P $S/c17_expected_value.py"
 add "options check"            "$D/c23_options_shadow.txt" "$P $S/c23_options_shadow.py $D/books.sqlite"
+add "copy tracker (paper)"     "$D/c46_copy_tracker.txt" "$P $S/c46_copy_tracker.py"
 N=${#CMDS[@]}; T0=$(date +%s)
 for ((i = 0; i < N; i++)); do
   printf "\r\033[K[%3d%%] step %d of %d: %s" $(( i * 100 / N )) $(( i + 1 )) "$N" "${LABELS[$i]}"

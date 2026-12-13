@@ -23,7 +23,12 @@ MON = r"(january|february|march|april|may|june|july|august|september|october|nov
 def family(slug, title=""):
     s = (slug or "").lower(); t = (title or "").lower()
     m = re.match(r"what-price-will-(bitcoin|ethereum)-hit-(.*)", s)
-    if m: return "daily touch ladder" if m.group(2).startswith("on-") else "monthly touch ladder" if m.group(2).startswith("in-") else "weekly touch ladder"
+    if m:
+        r_ = m.group(2)
+        if r_.startswith("on-"): return "daily touch ladder"
+        if r_.startswith("in-"): return "monthly touch ladder"
+        if r_.startswith("before-") or r_.startswith("by-"): return "other crypto markets"           # yearly / open-dated touch ladders: not one of the four ladders studied
+        return "weekly touch ladder"
     if re.match(r"(bitcoin|ethereum)-above-on-", s) or re.match(r"(bitcoin|ethereum)-price-on-", s): return "daily close ladder"
     if re.search(r"(bitcoin|btc|ethereum|eth|solana|sol|xrp|dogecoin|doge|crypto|hype|bnb)", s): return "other crypto markets"
     return "non-crypto markets"
