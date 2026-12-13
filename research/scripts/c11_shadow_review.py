@@ -15,7 +15,7 @@ book levels inside the limit, up to --cap $ per cell per event-day. MAKER = ceil
 inside the cell's window, with the maker's P&L on it.
 Days are event dates (the day the market resolves). Unresolved trades are listed as pending and excluded from P&L.
 """
-import argparse, json, os, sqlite3
+import argparse, json, os, sqlite3, math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import duckdb, numpy as np, pandas as pd
@@ -118,10 +118,17 @@ def wend(ed):
 # Filters as rules on a single snapshot (used in section 7, where each filter is run as its own strategy).
 H3 = {"carry": 24, "sellDn": 6, "sellUp": 9, "buyT": 18}; Z3 = {"carry": 2.5, "sellDn": 3.5, "sellUp": 2.5}
 def zscore(code, pct, rv): return pct / (rv / np.sqrt(365) * np.sqrt(H3[code] / 24)) if rv is not None and rv == rv and rv > 0 else np.nan
-def passes(strategy, code, asset, pct, tg):
+# v1 + distance in typical moves (section 13), frozen 2026-12-13 after c37_bull_regime.py and c38_vol_scaled_distance.py, and run by the live trader
+# from the same day (trader/live_rules.json "min_moves"): v1 unchanged, and for the two touch-selling rules the level must also be at least MOVES["k"]
+# typical moves away for the time LEFT at the snapshot (one typical move = rv / sqrt(365), scaled by sqrt(hours left / 24)). It only tightens v1.
+MOVES = dict(k=2.5, frozen="2026-12-13")
+def moves_left(pct, hours, rv): return pct / (rv / math.sqrt(365) * math.sqrt(hours / 24)) if rv is not None and rv == rv and rv > 0 and hours > 0 else np.nan
+def passes(strategy, code, asset, pct, tg, hours=None):
     if strategy == "none": return True
-    if not tg["keep"]: return False                      # v1 is the base of v2 and v3
-    if strategy == "v1" or code == "buyT": return True
+    if not tg["keep"]: return False                      # v1 is the base of v2, v3 and v1m
+    if strategy == "v1m" and code in ("sellDn", "sellUp"):
+        z = moves_left(pct, hours, tg["rv"]); return bool(z == z and z >= MOVES["k"])
+    if strategy in ("v1", "v1m") or code == "buyT": return True
     if strategy == "v2":
         if code == "carry": return pct >= 6 and tg["dow"] not in ("Mon", "Tue")
         if code == "sellDn": return pct >= 5 and tg["dow"] != "Sun"
@@ -209,8 +216,8 @@ for asset in ("ethereum", "bitcoin"):
             qq = q[px_now <= c["limit"] + EPS].sort_values(["ts", "pct"])
             tags = [tag(K, c["code"], ts_, ed_, sp_) for ts_, ed_, sp_ in zip(qq.ts, qq.event_date, qq.spot)]
             first_ts = qq.groupby(KEYS).ts.min().to_dict()
-            for sname in ("none", "v1", "v2", "v3"):
-                ok = np.array([passes(sname, c["code"], asset, p_, tg_) for p_, tg_ in zip(qq.pct, tags)], dtype=bool)
+            for sname in ("none", "v1", "v2", "v3", "v1m"):
+                ok = np.array([passes(sname, c["code"], asset, p_, tg_, h_) for p_, tg_, h_ in zip(qq.pct, tags, qq.hours)], dtype=bool)
                 if not ok.any(): continue
                 sel_ = qq[ok]; tsel = [tg_ for tg_, o_ in zip(tags, ok) if o_]
                 seen, spent7 = set(), {}
@@ -522,6 +529,31 @@ else:
     if len(lo_): print("\nlosing late-window trades:"); print(lo_[["cell", "event", "market", "entry", "hrs", "pct", "z", "vwap", "usd", "net", "r24"]].round(2).to_string(index=False))
     if a.trades: print("\nevery late-window trade:"); print(S11[["cell", "event", "dow", "market", "entry", "hrs", "pct", "z", "r24", "vwap", "usd", "win"]].round(3).to_string(index=False))
 
+# ---------- 13. v1 + distance in typical moves ----------
+print(f"\n=== 13. V1 + AT LEAST {MOVES['k']:g} TYPICAL MOVES AWAY (frozen {MOVES['frozen']}, and the live trader's rule from that day; event-days after it are out of sample) ===")
+print(f"v1 as it stands, and for sell downside and sell upside the level must also be at least {MOVES['k']:g} typical moves away for the time left at the snapshot. One typical move = the past")
+print("30 days' daily move (rv / sqrt(365)) x sqrt(hours left / 24). v1's own bands still apply, so a trade can only move further away or later in the window, never closer. Carry is as in v1.")
+if len(S7) and (S7.strategy == "v1m").any():
+    T13 = S7[S7.strategy.isin(["v1", "v1m"]) & S7.code.isin(["sellDn", "sellUp"])].copy(); T13["mv"] = [moves_left(p_, h_, r_) for p_, h_, r_ in zip(T13.pct, T13.hrs, T13.rv)]
+    R13 = T13.dropna(subset=["pnl"]).copy(); R13["net"] = R13.pnl - R13.fee; rows = []
+    for lab, m in (("whole period", np.ones(len(R13), bool)), (f"forward only (after {MOVES['frozen']})", (R13.event > MOVES["frozen"]).values)):
+        for st, nm in (("v1", "v1"), ("v1m", f"v1 + {MOVES['k']:g} moves")):
+            for cell in ("sellDn", "sellUp", "both"):
+                x = R13[m & (R13.strategy == st).values & ((R13.code == cell).values if cell != "both" else True)]
+                if x.empty: rows.append(dict(period=lab, book=nm, rule=cell, trades=0)); continue
+                d = x.groupby("event").net.sum()
+                rows.append(dict(period=lab, book=nm, rule=cell, trades=len(x), losses=int((x.win == 0).sum()), staked=round(x.usd.sum()), avg_price=round(np.average(x.vwap, weights=x.usd), 4), median_pct_away=round(x.pct.median(), 2),
+                                 median_moves=round(x.mv.median(), 2), median_hrs_left=round(x.hrs.median(), 1), net=round(x.net.sum(), 2), roi=f"{x.net.sum() / x.usd.sum():+.1%}", days=x.event.nunique(), worst_day=round(d.min(), 2)))
+    print(pd.DataFrame(rows).to_string(index=False))
+    k1 = R13[R13.strategy == "v1"]; km = R13[R13.strategy == "v1m"]; sm = set(zip(km.cell, km.event)); s1 = set(zip(k1.cell, k1.event))
+    gone = k1[[k_ not in sm for k_ in zip(k1.cell, k1.event)]]; moved = km.merge(k1[["cell", "event", "market", "entry"]], on=["cell", "event"], suffixes=("", "_v1")); moved = moved[(moved.market != moved.market_v1) | (moved.entry != moved.entry_v1)]
+    print(f"against v1: {len(gone)} rule-days v1 trades that this skips ({int((gone.win == 0).sum())} losses, net ${gone.net.sum():+,.2f}); {len(moved)} rule-days where it takes a different level or a later minute; {len(km) - len(moved)} the same level and minute as v1; {len(km)} trades in all")
+    lo13 = km[km.win == 0]
+    if len(lo13): print("\nlosing trades of v1 + moves:"); print(lo13[["cell", "event", "market", "entry", "hrs", "pct", "mv", "rv", "vwap", "usd", "net", "r24"]].round(2).to_string(index=False))
+    if len(gone): print("\nv1 trades it skips (never far enough inside the window and price limit):"); print(gone[["cell", "event", "market", "entry", "hrs", "pct", "mv", "rv", "vwap", "usd", "win", "net"]].round(2).to_string(index=False))
+    if a.trades: print("\nevery v1 + moves trade:"); print(T13[T13.strategy == "v1m"][["cell", "event", "dow", "market", "entry", "hrs", "pct", "mv", "rv", "r24", "vwap", "usd", "win"]].round(3).to_string(index=False))
+else: print("no trades")
+
 # ---------- 12. the downside-Yes candidate ----------
 S12 = pd.DataFrame(dny_rows)
 print(f"\n=== 12. DOWNSIDE-YES CANDIDATE (frozen {DNY['frozen']}; event-days after that are out of sample) ===")
@@ -556,13 +588,15 @@ if len(S7):
     fed_p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "trader", "fed_days.json")
     FED = set(json.load(open(fed_p))["days"]) if os.path.exists(fed_p) else set()
     rules_p = os.path.join(os.path.dirname(fed_p), "live_rules.json"); LIVE_RULES = set(json.load(open(rules_p))["rules"]) if os.path.exists(rules_p) else {"carry", "sellDn", "sellUp"}
-    vf = B[(B.strategy == "v1") & B.code.isin(LIVE_RULES) & ~((B.code == "sellUp") & B.event.isin(FED))].assign(strategy="v1_fed"); B = pd.concat([B, vf], ignore_index=True)
-    NAMES = {"none": "no filter", "v1": "v1", "v1_fed": "v1, live rule", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
+    LIVE_MOVES = json.load(open(rules_p)).get("min_moves") if os.path.exists(rules_p) else None
+    if LIVE_MOVES is not None and abs(float(LIVE_MOVES) - MOVES["k"]) > 1e-9: print(f"NOTE: the live trader's min_moves ({LIVE_MOVES}) is not section 13's {MOVES['k']:g}; the 'v1, live rule' row below uses section 13's trades and is NOT what live runs.")
+    vf = B[(B.strategy == ("v1m" if LIVE_MOVES is not None else "v1")) & B.code.isin(LIVE_RULES) & ~((B.code == "sellUp") & B.event.isin(FED))].assign(strategy="v1_fed"); B = pd.concat([B, vf], ignore_index=True)
+    NAMES = {"none": "no filter", "v1": "v1", "v1m": f"v1 + {MOVES['k']:g} moves", "v1_fed": "v1, live rule", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
     print(f"\n=== 10. RETURN ON CAPITAL (selling rules; capital ${a.bankroll:,.0f}, fixed — profits are not re-staked) ===")
     print("'on staked' = net / everything staked (edge per $ per trade). 'on capital' = net / the capital, over the whole period, not annualised. Every trade settles within a day, so the capital in use")
     print("on a day is about that event-day's stake ('largest day'); a book whose largest day is above 100% of capital could not have been run in full on this capital.")
     print("'v1, live rule' = what the live trader runs: v1 with no sell-upside on Fed decision days (trader/fed_days.json, since 2026-12-12) and only the rules listed in")
-    print("trader/live_rules.json (" + ", ".join(sorted(LIVE_RULES)) + "; carry off since 2026-12-13). v1 itself stays as frozen, carry included.")
+    print("trader/live_rules.json (" + ", ".join(sorted(LIVE_RULES)) + "; carry off since 2026-12-13)" + (f", with touch levels at least {LIVE_MOVES:g} typical moves away (since 2026-12-13)" if LIVE_MOVES is not None else "") + ". v1 itself stays as frozen, carry included.")
     alld = sorted(B.event.unique()); rows, run = [], {}
     for s_, nm in NAMES.items():
         x = B[B.strategy == s_]

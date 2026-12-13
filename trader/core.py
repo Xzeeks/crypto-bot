@@ -15,7 +15,7 @@ Sell upside stands down on Fed decision days (trader/fed_days.json; decided 2026
 frozen; replay_check.py applies the same exclusion to the shadow's trades before comparing.
 Size: whatever the book offers inside the limit, up to `cap` dollars per rule, per asset, per event-day.
 """
-import json, os
+import json, os, math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -41,6 +41,23 @@ def load_rules(path=None):
             return set(json.load(fh)["rules"])
     except FileNotFoundError:
         return {c["code"] for c in CELLS}
+
+
+def load_min_moves(path=None):
+    """The fewest 'typical moves' a touch level must be away for the live trader to sell it (trader/live_rules.json, "min_moves"); None = no such rule."""
+    try:
+        with open(path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_rules.json")) as fh:
+            v = json.load(fh).get("min_moves")
+        return None if v is None else float(v)
+    except FileNotFoundError:
+        return None
+
+
+def moves_away(pct, hours, rv):
+    """Distance in typical moves for the time left. rv = the past 30 days' volatility, annualised %, known at the day's start (c11's 'rv').
+    One typical move = rv / sqrt(365) (a day's move, %) scaled by sqrt(hours left / 24). None when rv is not known."""
+    if rv is None or rv != rv or rv <= 0 or hours <= 0: return None
+    return pct / (rv / math.sqrt(365) * math.sqrt(hours / 24))
 
 
 def window_end(event_date):
@@ -84,12 +101,14 @@ class Engine:
       close_at(asset, minute_ts)                      close of the 1m candle that opens at minute_ts, or None
       touched(asset, direction, strike, ws, ts)       True if a candle opening in [ws, ts) that had finished by ts reached the level
       above_avg(asset, date)                          True/False/None: the day's 00:00 ET price >= its 30-day average
+      rv(asset, date)                                 the past 30 days' volatility, annualised %, as known at 00:00 ET of that date, or None (only used with min_moves)
     State (what has been entered, and how much of each cap is used) lives in `seen` and `spent`; the caller restores it after a restart.
     """
-    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=(), rules=None):
+    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=(), rules=None, min_moves=None):
         self.prices, self.cap, self.min_shares = prices, float(cap), float(min_shares)
         self.rules = None if rules is None else set(rules)   # rule codes that may trade; None = all of v1's rules
         self.no_sell_up_days = set(no_sell_up_days)   # event-days on which sell upside takes no trade (Fed decision days)
+        self.min_moves = None if min_moves is None else float(min_moves)   # touch rules only: a level must be at least this many typical moves away (None = no such rule)
         self.seen = set()          # (code, asset, event_date, direction, strike)
         self.spent = {}            # (code, asset, event_date) -> $ used of the cap
 
@@ -124,13 +143,17 @@ class Engine:
                 r24 = None if prev is None else (r["spot"] / prev - 1) * 100
                 above = self.prices.above_avg(asset, datetime.fromtimestamp(int(ts), NY).date())
                 if not v1_keep(c["code"], r24, above): continue
+                mv = None
+                if self.min_moves is not None and c["fam"] == "hit":       # not far enough yet in typical moves: look again next tick, as time runs down
+                    mv = moves_away(pct, hours, self.prices.rv(asset, datetime.fromtimestamp(int(ts), NY).date()))
+                    if mv is None or mv < self.min_moves: continue
                 self.seen.add(key)                                   # one look per level per day, as in the shadow review
                 ck = (c["code"], asset, r["event_date"])
                 cost, shares, worst = walk(r["bids_json"], r["asks_json"], c["side"], c["limit"], self.cap - self.spent.get(ck, 0.0))
                 if cost <= 0 or shares < self.min_shares: continue
                 out.append(dict(key=key, cap_key=ck, code=c["code"], asset=asset, cell=f"{SHORT[asset]} {c['code']}", side=c["side"], event_date=r["event_date"],
                                 direction=r["direction"], strike=float(r["strike"]), ts=int(ts), pct=pct, hours=hours, best_px=px, limit_px=round(worst, 4),
-                                cost=cost, shares=shares, vwap=cost / shares, r24=r24, above=above, spot=r["spot"],
+                                cost=cost, shares=shares, vwap=cost / shares, r24=r24, above=above, spot=r["spot"], moves=mv,
                                 token=r.get("yes_token") if c["side"] == "yes" else r.get("no_token"), resolve_ts=r["resolve_ts"], window_start=r["window_start"]))
                 self.spent[ck] = self.spent.get(ck, 0.0) + cost      # provisional: the caller corrects it with fill() once the real fill is known
         return out

@@ -13,7 +13,7 @@ import argparse, os, sqlite3, sys
 from datetime import datetime, timedelta
 import duckdb, numpy as np, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from trader.core import Engine, NY, load_fed_days, load_rules, midnight
+from trader.core import Engine, NY, load_fed_days, load_min_moves, load_rules, midnight
 
 ap = argparse.ArgumentParser(); ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=250, help="must be the cap the review was run with (c11 default: a quarter of its --bankroll)")
 a = ap.parse_args(); PRE = {"ethereum": "eth", "bitcoin": "btc"}
@@ -35,7 +35,7 @@ class Hist:
             f0 = datetime.fromtimestamp(t0, NY).date() + timedelta(days=1); f1 = datetime.fromtimestamp(t1, NY).date()
             dl = [f0 + timedelta(days=i) for i in range((f1 - f0).days + 1)]
             dc = pd.Series({d: kk.get(int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp()), np.nan) for d in dl}).ffill()
-            self.dc[asset], self.ma[asset] = dc, dc.rolling(30).mean()
+            self.dc[asset], self.ma[asset] = dc, dc.rolling(30).mean(); self.rvs = getattr(self, "rvs", {}); self.rvs[asset] = np.log(dc).diff().rolling(30).std() * np.sqrt(365) * 100
     def close_at(self, asset, minute_ts):
         v = self.k[asset][3].get(int(minute_ts)); return None if v is None or v != v else float(v)
     def touched(self, asset, direction, strike, ws, ts):
@@ -45,11 +45,13 @@ class Hist:
     def above_avg(self, asset, date):
         c, m = self.dc[asset].get(date, np.nan), self.ma[asset].get(date, np.nan)
         return None if (c != c or m != m) else bool(c >= m)
+    def rv(self, asset, date):
+        v = self.rvs[asset].get(date, np.nan); return None if v != v else round(float(v), 1)
 
 
 con = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
 ws = {(f, s, e, d, float(k)): max(midnight(e), cr or 0) for f, s, e, d, k, cr in con.execute("SELECT family, asset, event_date, direction, strike, created_ts FROM markets")}
-FED = load_fed_days(); RULES = load_rules(); eng = Engine(Hist(), a.cap, 0.0, FED, RULES); got = []
+FED = load_fed_days(); RULES = load_rules(); MOVES = load_min_moves(); eng = Engine(Hist(), a.cap, 0.0, FED, RULES, MOVES); got = []
 for asset in PRE:
     b = pd.read_sql("SELECT ts, family, event_date, direction, strike, resolve_ts, spot, best_bid, best_ask, bids_json, asks_json FROM books WHERE asset = ? ORDER BY ts", con, params=(asset,))
     b["best_bid"] = b.best_bid.astype(object).where(b.best_bid.notna(), None); b["best_ask"] = b.best_ask.astype(object).where(b.best_ask.notna(), None)
@@ -60,11 +62,11 @@ for asset in PRE:
 G = pd.DataFrame(got)
 G["market"] = [f"{d}{k:g}" for d, k in zip(G.direction, G.strike)]; G["entry"] = [datetime.fromtimestamp(t, NY).strftime("%m-%d %H:%M") for t in G.ts]
 G = G.rename(columns={"event_date": "event", "cost": "usd"})[["cell", "event", "market", "entry", "usd", "vwap"]]
-S = pd.read_pickle(os.path.join(a.data_dir, "c11_trades.pkl")); S = S[(S.strategy == "v1") & S.code.isin(RULES)]; n_fed = int(((S.code == "sellUp") & S.event.isin(FED)).sum())
+S = pd.read_pickle(os.path.join(a.data_dir, "c11_trades.pkl")); S = S[(S.strategy == ("v1m" if MOVES else "v1")) & S.code.isin(RULES)]; n_fed = int(((S.code == "sellUp") & S.event.isin(FED)).sum())
 S = S[~((S.code == "sellUp") & S.event.isin(FED))][["cell", "event", "market", "entry", "usd", "vwap"]]      # the live book's one difference from the shadow's v1
 m = G.merge(S, on=["cell", "event", "market"], how="outer", suffixes=("_engine", "_shadow"), indicator=True)
 bad = m[(m._merge != "both") | (m.entry_engine != m.entry_shadow) | ((m.usd_engine - m.usd_shadow).abs() > 0.005) | ((m.vwap_engine - m.vwap_shadow).abs() > 0.0001)]
-print(f"engine trades {len(G)} (${G.usd.sum():,.2f}); shadow v1 trades {len(S)} (${S.usd.sum():,.2f}) after leaving out {n_fed} sell-upside trade(s) on Fed decision days; cap ${a.cap:g}; events {G.event.min()} .. {G.event.max()}")
+print(f"engine trades {len(G)} (${G.usd.sum():,.2f}); shadow {"v1 + moves" if MOVES else "v1"} trades {len(S)} (${S.usd.sum():,.2f}) after leaving out {n_fed} sell-upside trade(s) on Fed decision days; cap ${a.cap:g}; events {G.event.min()} .. {G.event.max()}")
 if len(bad):
     print("DIFFERENCES:"); print(bad.to_string(index=False)); sys.exit(1)
 print("PASS: the engine picks exactly the shadow review's v1 trades, less sell-upside on Fed decision days (same level, same minute, same dollars, same price)")
