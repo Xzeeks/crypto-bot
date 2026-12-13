@@ -55,6 +55,10 @@ CELLS = [
 # Late-window candidate (section 11), frozen 2026-12-11 after c29_entry_time.py: touch ladder, either direction, in the last 3 hours, on levels
 # 3 to 6 typical moves away for the time left (any % distance), No at 0.99 or less, with v1's 24h-move condition for that direction.
 LATE = dict(hours=3, z=(3, 6), limit=0.99, frozen="2026-12-11")
+# Downside-Yes candidate (section 12), frozen 2026-12-13 after c36_direction_regimes.py: touch ladder, BUY YES on a level 3-5% below the price with
+# 12-18 hours left (06:00-12:00 New York), Yes at 0.25 or less, one trade per asset per event-day, stake 1% of the capital. Two versions side by
+# side: every week, and only when the price is down 3% or more over the past 7 days at the snapshot.
+DNY = dict(hours=(12, 18), pct=(3, 5), limit=0.25, stake=0.01, fall=-3.0, frozen="2026-12-13")
 SHORT = {"ethereum": "ETH", "bitcoin": "BTC"}; PRE = {"ethereum": "eth", "bitcoin": "btc"}
 KEYS = ["event_date", "direction", "strike"]
 DOW = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -136,7 +140,7 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 con = sqlite3.connect(a.db)
-trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows = [], [], set(), [], [], [], []
+trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows = [], [], set(), [], [], [], [], []
 stale_n = {}
 for asset in ("ethereum", "bitcoin"):
     K = load_k(asset); RNG = None; DV = load_dvol(asset) if MODEL_IV else None
@@ -275,6 +279,21 @@ for asset in ("ethereum", "bitcoin"):
                 late_rows.append(dict(strategy="late", cell=f"{SHORT[asset]} {code_}", asset=asset, code=code_, side="no", hrs=round(r.hours, 2), rv=tg_["rv"], event=r.event_date, market=f"{r.direction}{r.strike:g}",
                                  entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"), waited_min=0, pct=round(r.pct, 2), z=round(z_, 2), vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), win=win,
                                  pnl=None if win is None else shares * win - cost, r24=tg_["r24"], trend=tg_["trend"], dow=tg_["dow"]))
+            # --- section 12: the downside-Yes candidate. The first snapshot in the window with a qualifying level (the nearest one first); one trade per event-day per version.
+            dq = b[(b.direction == "↓") & (b.hours >= DNY["hours"][0]) & (b.hours <= DNY["hours"][1]) & (b.pct >= DNY["pct"][0]) & (b.pct <= DNY["pct"][1]) & b.best_ask.notna()]
+            dq = dq[dq.best_ask <= DNY["limit"] + EPS].sort_values(["ts", "pct"]); done_d = set()
+            for r in dq.itertuples():
+                if (("all", r.event_date) in done_d) and (("fall", r.event_date) in done_d): continue
+                p7 = K[0].get((int(r.ts) - 7 * 86400) // 60 * 60, np.nan); r7 = (r.spot / p7 - 1) * 100 if p7 == p7 else np.nan
+                for ver in ("all", "fall"):
+                    if (ver, r.event_date) in done_d or (ver == "fall" and not (r7 <= DNY["fall"])): continue
+                    cost, shares = walk(r, "yes", DNY["limit"], DNY["stake"] * a.bankroll)
+                    if cost <= 0 or shares < 5: continue
+                    done_d.add((ver, r.event_date)); tg_ = tag(K, "buyT", r.ts, r.event_date, r.spot)
+                    o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else o; vw = cost / shares
+                    dny_rows.append(dict(strategy=ver, cell=f"{SHORT[asset]} dnYes", asset=asset, code="dnYes", side="yes", hrs=round(r.hours, 2), event=r.event_date, market=f"{r.direction}{r.strike:g}",
+                                    entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"), pct=round(r.pct, 2), vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), win=win,
+                                    pnl=None if win is None else shares * win - cost, r24=tg_["r24"], r7=None if r7 != r7 else round(r7, 2), dow=tg_["dow"]))
 
 t = pd.DataFrame(trades)
 if t.empty: raise SystemExit("no shadow trades found")
@@ -502,6 +521,29 @@ else:
     lo_ = R11[R11.win == 0]
     if len(lo_): print("\nlosing late-window trades:"); print(lo_[["cell", "event", "market", "entry", "hrs", "pct", "z", "vwap", "usd", "net", "r24"]].round(2).to_string(index=False))
     if a.trades: print("\nevery late-window trade:"); print(S11[["cell", "event", "dow", "market", "entry", "hrs", "pct", "z", "r24", "vwap", "usd", "win"]].round(3).to_string(index=False))
+
+# ---------- 12. the downside-Yes candidate ----------
+S12 = pd.DataFrame(dny_rows)
+print(f"\n=== 12. DOWNSIDE-YES CANDIDATE (frozen {DNY['frozen']}; event-days after that are out of sample) ===")
+print(f"Touch ladder: BUY YES on a level {DNY['pct'][0]}-{DNY['pct'][1]}% below the price with {DNY['hours'][0]}-{DNY['hours'][1]} hours left (06:00-12:00 New York), Yes at {DNY['limit']} or less, never a touched level.")
+print(f"Taker, the first qualifying snapshot (nearest level first), one trade per asset per event-day, ${DNY['stake'] * a.bankroll:,.0f} a trade (1% of capital). 'every week' takes any day;")
+print(f"'falling week' only enters while the price is down {abs(DNY['fall']):g}% or more over the past 7 days. Most trades LOSE: the result rests on a few wins, so read the count of wins, not the total.")
+if S12.empty: print("no downside-Yes trades")
+else:
+    S12.to_pickle(os.path.join(a.data_dir, "c11_dny.pkl"))
+    R12 = S12.dropna(subset=["pnl"]).copy(); R12["net"] = R12.pnl - R12.fee; rows = []; NM = {"all": "every week", "fall": "falling week"}
+    for ver in ("all", "fall"):
+        for lab, x in ((NM[ver] + ", whole period", R12[R12.strategy == ver]), (NM[ver] + f", forward only (after {DNY['frozen']})", R12[(R12.strategy == ver) & (R12.event > DNY["frozen"])])):
+            if x.empty: rows.append(dict(book=lab, trades=0)); continue
+            d = x.groupby("event").net.sum()
+            rows.append(dict(book=lab, trades=len(x), wins=int((x.win == 1).sum()), hit_pct=round((x.win == 1).mean() * 100, 1), avg_price=round(x.vwap.mean(), 4), staked=round(x.usd.sum()), net=round(x.net.sum(), 2),
+                             roi=f"{x.net.sum() / x.usd.sum():+.1%}", winning_days=int(x[x.win == 1].event.nunique()), days=x.event.nunique(), worst_day=round(d.min(), 2), best_day=round(d.max(), 2), longest_losing_run=int(max((len(list(g_)) for k_, g_ in __import__("itertools").groupby(x.sort_values("event").win) if k_ == 0), default=0))))
+    print(pd.DataFrame(rows).to_string(index=False))
+    w_ = R12[(R12.win == 1) & (R12.strategy == "all")]
+    if len(w_): print("\nwinning trades (every-week version; '7d' = the 7-day move at entry, so -3 or lower is also a falling-week trade):"); print(w_[["cell", "event", "market", "entry", "hrs", "pct", "vwap", "usd", "net", "r24", "r7"]].round(2).to_string(index=False))
+    if a.trades: print("\nevery downside-Yes trade:"); print(S12[["strategy", "cell", "event", "dow", "market", "entry", "hrs", "pct", "r24", "r7", "vwap", "usd", "win"]].round(3).to_string(index=False))
+    pend12 = S12[S12.pnl.isna() & (S12.strategy == "all")]
+    if len(pend12): print("\npending: " + "; ".join(f"{r_.cell} {r_.market} ({r_.event}) at {r_.vwap:.3f}" for r_ in pend12.itertuples()))
 
 if len(S7) and (len(S8) or len(S9)):
     pd.concat([S7] + [x_[[c_ for c_ in S7.columns if c_ in x_.columns]] for x_ in (S8, S9) if len(x_)], ignore_index=True).to_pickle(os.path.join(a.data_dir, "c11_trades.pkl"))
