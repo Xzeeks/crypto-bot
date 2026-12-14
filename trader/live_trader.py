@@ -22,6 +22,8 @@ Sell-upside takes no trades on Fed decision days (trader/fed_days.json).
 Limits (all enforced here; the wallet is shared with the NBA bot, so nothing on Polymarket enforces them):
   --cap          $ per rule, per asset, per event-day                      (default 50)
   --bankroll     never more than this at stake, net of realised losses     (default 500)
+  --compound     add realised PROFITS to the bankroll too, so more trades fit at once as the book grows (added 2026-12-14).
+                 The size of each trade (--cap) and the halt do not change. Winnings must be claimed for the cash to be there.
   --halt-loss    stop opening trades once realised P&L is at or below -this (default 150)
   --min-shares   Polymarket rejects orders under 5 shares                  (default 5)
 Winning shares become cash only when they are claimed on polymarket.com; the trader cannot do that.
@@ -38,7 +40,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--books", default="/root/crypto-bot/data/books.sqlite"); ap.add_argument("--db", default="/root/crypto-bot/data/trader.sqlite")
 ap.add_argument("--mode-file", default="/root/crypto-bot/data/trader_mode"); ap.add_argument("--kill-file", default="/root/crypto-bot/KILL_CRYPTO")
 ap.add_argument("--lark", default=os.path.expanduser("~/.config/crypto_trader/lark.json"))
-ap.add_argument("--assets", default="ethereum,bitcoin"); ap.add_argument("--cap", type=float, default=50); ap.add_argument("--bankroll", type=float, default=500)
+ap.add_argument("--assets", default="ethereum,bitcoin"); ap.add_argument("--cap", type=float, default=50); ap.add_argument("--bankroll", type=float, default=500); ap.add_argument("--compound", action="store_true", help="realised profits are added to the bankroll (losses always reduce it)")
 ap.add_argument("--halt-loss", type=float, default=150); ap.add_argument("--min-shares", type=float, default=5); ap.add_argument("--fee-rate", type=float, default=0.01, help="dry mode only; live fees come from the fills")
 ap.add_argument("--fill-wait", type=float, default=8, help="seconds to leave a live order on the book before cancelling the rest")
 ap.add_argument("--max-tick-age", type=float, default=90, help="ignore a logger snapshot older than this many seconds")
@@ -167,6 +169,7 @@ def kv_get(k, default=None):
     r = db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone(); return default if r is None else r[0]
 def kv_set(k, v): db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 def realised(mode): return db.execute("SELECT COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome IS NOT NULL", (mode,)).fetchone()[0]
+def bankroll_now(mode): r = realised(mode); return a.bankroll + (r if a.compound else min(0.0, r))
 def open_cost(mode): return db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode=? AND outcome IS NULL AND status IN ('working','filled','dry')", (mode,)).fetchone()[0]
 def summary(mode):
     n, w, l, st, pnl = db.execute("SELECT COUNT(*), SUM(outcome=1), SUM(outcome=0), COALESCE(SUM(cost),0), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND cost>0 AND outcome IS NOT NULL", (mode,)).fetchone()
@@ -325,7 +328,7 @@ def step(st):
         if mode == "live" and not sidecar_alive():
             ALERT.send("the order sidecar's heartbeat is stale: no live orders are being placed", key="sidecar"); continue
         for it in engine.candidates(asset, rows, ts):
-            avail = a.bankroll + min(0.0, realised(mode)) - open_cost(mode)
+            avail = bankroll_now(mode) - open_cost(mode)
             if it["cost"] > avail + 1e-6:
                 engine.fill(it, 0.0); ALERT.send(f"skipped {it['cell']} {it['direction']}{it['strike']:g}: ${it['cost']:.2f} wanted but only ${avail:.2f} of the bankroll is free", key=("bankroll", it["cell"])); continue
             place(mode, engine, it)
@@ -347,7 +350,7 @@ def start():
     mode = get_mode()
     st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
     today = datetime.fromtimestamp(now(), NY).date().isoformat(); nxt = min((d for d in FED if d >= today), default=None)
-    ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}, halt at -${a.halt_loss:g}; "
+    ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}{' + realised profit (now $%.2f)' % bankroll_now(mode) if a.compound else ''}, halt at -${a.halt_loss:g}; "
                f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}); rules on: {', '.join(sorted(RULES))}" + (f"; OFF: {', '.join(OFF)}" if OFF else "") + (f"; touch levels at least {MOVES:g} typical moves away" if MOVES else "") + f".\n{summary('live')}\n{summary('dry')}")
     return st
 

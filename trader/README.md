@@ -42,6 +42,7 @@ Built 2026-12-11. Nothing here places an order until the two go-live steps at th
 
 - $50 per rule, per asset, per event-day (`--cap`); six buckets, so $300 a day at most.
 - Never more at stake than $500 less realised losses (`--bankroll`). Profits are not re-staked.
+  Since 14 Dec 2026 the deployed service adds `--compound` (bankroll 18): realised profits are added to the bankroll, so more trades fit at once as the book grows. Trade size (`--cap`) and the halt are unchanged; at most 4 trades can be open at once (2 rules x 2 assets).
 - No new trades once realised P&L is at or below -$150 (`--halt-loss`), until someone looks.
 - Orders under 5 shares are skipped (Polymarket's minimum).
 - No trade on a snapshot older than 90 seconds, on missing Binance candles, or without the sidecar's heartbeat.
