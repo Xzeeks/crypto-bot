@@ -19,7 +19,7 @@ pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40); p
 ap = argparse.ArgumentParser(); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--fee-rate", type=float, default=0.01); ap.add_argument("--cap", type=float, default=50)
 a = ap.parse_args(); NY = ZoneInfo("America/New_York"); P = lambda n: os.path.join(a.data_dir, n); PRE = {"ethereum": "eth", "bitcoin": "btc"}; SH = {"ethereum": "ETH", "bitcoin": "BTC"}
 FED = set(json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "trader", "fed_days.json")))["days"])
-VB = [0, 40, 60, 80, np.inf]; VL = ["vol < 40", "40..60", "60..80", "> 80"]; KS = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
+VB = [0, 40, 60, 80, np.inf]; VL = ["vol < 40", "40..60", "60..80", "> 80"]; KS = (1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0)
 def gap(px):
     e = [0.90, 0.95, 0.975, 0.99]; return np.array([0.005, 0.010, 0.007, 0.0055, 0.0015])[np.searchsorted(e, px)]
 K = {}; A = []
@@ -57,9 +57,11 @@ for nm, X, fixed in (("SELL UPSIDE (9h left)", U, (3, 4, 5, 6)), ("SELL DOWNSIDE
         rows.append(o)
     print(pd.DataFrame(rows).to_string(index=False))
     print("   distance in % that each multiple works out to (median per band): " + "; ".join(f"{vb}: " + ", ".join(f"{k_:g}x = {(k_ * X[X.vb == vb].tm).median():.1f}%" for k_ in (2, 2.5, 3, 3.5)) for vb in VL))
-    for k_ in (2.5, 3.0, 3.5):
+    for k_ in (2.25, 2.5, 3.0, 3.5):
         print(f"   {k_:g} moves by year (% touched): " + "; ".join(f"{y}: {(q.exc >= k_ * q.tm).mean() * 100:.1f}" for y, q in X.groupby("yr")) + f";  ETH {(X[X.asset == 'ethereum'].exc >= k_ * X[X.asset == 'ethereum'].tm).mean() * 100:.1f}, BTC {(X[X.asset == 'bitcoin'].exc >= k_ * X[X.asset == 'bitcoin'].tm).mean() * 100:.1f}")
-    lo = fixed[0]; print(f"   v1's nearest level ({lo}%) by year (% touched): " + "; ".join(f"{y}: {(q.exc >= lo).mean() * 100:.1f}" for y, q in X.groupby("yr")))
+    lo = fixed[0]; L_ = X[np.maximum(lo, 2.25 * X.tm) <= 7]; t_ = L_.exc >= np.maximum(lo, 2.25 * L_.tm)                # added 2026-12-15: the live rule's nearest allowed distance
+    print(f"   THE LIVE RULE's nearest allowed level (the further of {lo}% and 2.25 moves, where that is within 7%): touched on {t_.mean() * 100:.1f}% of {len(L_)} days ({int(t_.sum())} days); by year: " + "; ".join(f"{y}: {t_[q.index].mean() * 100:.1f}" for y, q in L_.groupby("yr")) + "; by vol band: " + "; ".join(f"{vb}: {t_[q.index].mean() * 100:.1f}" for vb, q in L_.groupby("vb", observed=True)) + f"; ETH {t_[L_.asset == 'ethereum'].mean() * 100:.1f}, BTC {t_[L_.asset == 'bitcoin'].mean() * 100:.1f}")
+    print(f"   v1's nearest level ({lo}%) by year (% touched): " + "; ".join(f"{y}: {(q.exc >= lo).mean() * 100:.1f}" for y, q in X.groupby("yr")))
     print(f"   a floor under the multiple, so a calm market cannot pull the level in too close: 2.5 moves but never nearer than 2%: {(X.exc >= np.maximum(2.5 * X.tm, 2)).mean() * 100:.1f}%; 3 moves, never nearer than 2%: {(X.exc >= np.maximum(3 * X.tm, 2)).mean() * 100:.1f}%;"
           f" calm band only (vol < 40): 2.5 moves {(X[X.vol < 40].exc >= 2.5 * X[X.vol < 40].tm).mean() * 100:.1f}% at a median {(2.5 * X[X.vol < 40].tm).median():.1f}% away, against fixed {lo}% {(X[X.vol < 40].exc >= lo).mean() * 100:.1f}%\n")
 
@@ -99,7 +101,8 @@ for nm, w, v1b in (("SELL UPSIDE", wu, (3, 7)), ("SELL DOWNSIDE", wd, (4, 7))):
     rows = [line(f"v1: fixed {v1b[0]}-{v1b[1]}% away", run(w & (Q.pct >= v1b[0]) & (Q.pct <= v1b[1])))]; B[(nm, "v1")] = run(w & (Q.pct >= v1b[0]) & (Q.pct <= v1b[1]))
     for k_ in (2.0, 2.5, 3.0, 3.5):
         B[(nm, k_)] = run(w & (Q.z >= k_) & (Q.pct >= 1.5) & (Q.pct <= 9)); rows.append(line(f"at least {k_:g} moves away (any % from 1.5 to 9)", B[(nm, k_)]))
-    for k_ in (2.5, 3.0):
+    for k_ in (2.25, 2.5, 3.0):
+        B[(nm, f'in{k_:g}')] = run(w & (Q.z >= k_) & (Q.pct >= v1b[0]) & (Q.pct <= v1b[1]))
         rows.append(line(f"at least {k_:g} moves AND inside v1's {v1b[0]}-{v1b[1]}% band (only tightens)", run(w & (Q.z >= k_) & (Q.pct >= v1b[0]) & (Q.pct <= v1b[1]))))
     print(f"\n=== B1. {nm} ==="); print(pd.DataFrame(rows).to_string(index=False))
     for key, lab in (("v1", "v1"), (2.5, "2.5 moves"), (3.0, "3 moves")):
@@ -108,5 +111,5 @@ for nm, w, v1b in (("SELL UPSIDE", wu, (3, 7)), ("SELL DOWNSIDE", wd, (4, 7))):
     new = x[[k_ not in kv for k_ in zip(x.asset, x.event_date)]]; gone = v[[k_ not in kx for k_ in zip(v.asset, v.event_date)]]
     print(f"   2.5 moves against v1: {len(new)} asset-days it trades that v1 does not ({int((new.win == 0).sum())} losses, net ${new.net.sum():+.0f}, median {new.pct.median():.1f}% away, avg price {new.no.mean():.3f}); "
           f"{len(gone)} asset-days v1 trades that it skips ({int((gone.win == 0).sum())} losses, net ${gone.net.sum():+.0f}, median {gone.pct.median():.1f}% away)")
-    lo_ = pd.concat([B[(nm, k_)][B[(nm, k_)].win == 0].assign(book=str(k_)) for k_ in ("v1", 2.0, 2.5, 3.0, 3.5)])
+    lo_ = pd.concat([B[(nm, k_)][B[(nm, k_)].win == 0].assign(book=str(k_)) for k_ in ("v1", 2.0, 2.5, 3.0, 3.5, "in2.25")])
     if len(lo_): print("   losing trades:"); print(lo_[["book", "asset", "event_date", "strike", "hours", "pct", "z", "vol", "no", "r24"]].round(2).to_string(index=False))
