@@ -1,0 +1,83 @@
+diff -ruN a/trader/clob-ts/src/server.ts b/trader/clob-ts/src/server.ts
+--- a/trader/clob-ts/src/server.ts	2026-12-16 13:03:32.735000028 +0000
++++ b/trader/clob-ts/src/server.ts	2026-12-16 13:03:32.745000028 +0000
+@@ -23,6 +23,7 @@
+ import { log } from "./log.js";
+ import { initClient } from "./auth.js";
+ import { startHeartbeat, stopHeartbeat } from "./heartbeat.js";
++import { startWalletCash } from "./wallet_cash.js";
+ import { reconcileOnStartup, startSubmitLoop, type SubmitLoopHandle } from "./submit.js";
+ 
+ let _shuttingDown = false;
+@@ -47,6 +48,14 @@
+     process.exit(3);
+   }
+ 
++  // 2b. CLOB-05: publish the wallet's cash to the trades DB once a minute, so a
++  // trader can skip an order the wallet cannot pay for. Never fatal.
++  try {
++    startWalletCash(client);
++  } catch (err: unknown) {
++    log.warn({ err: (err as Error).message }, "CLOB-05: wallet cash publisher not started");
++  }
++
+   // 3. Crash reconciliation. Must complete before we start processing new
+   // pending rows — otherwise we could race against orders that are already
+   // on the CLOB book from a prior run.
+diff -ruN a/trader/clob-ts/src/wallet_cash.ts b/trader/clob-ts/src/wallet_cash.ts
+--- a/trader/clob-ts/src/wallet_cash.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/trader/clob-ts/src/wallet_cash.ts	2026-12-16 13:03:32.747000028 +0000
+@@ -0,0 +1,53 @@
++/**
++ * CLOB-05: publish the wallet's cash (pUSD the CLOB sees) to the trades DB.
++ *
++ * Table clob_wallet_cash (single row, id = 1): balance_usd, raw, ts (ISO, UTC).
++ * Created here if missing, so no migration is needed and a DB whose trader
++ * never reads it is unaffected. Refreshed every WALLET_CASH_INTERVAL_MS
++ * (default 60000). A failed read writes nothing: the row goes stale and the
++ * reader is expected to ignore a stale row (fail open).
++ *
++ * Why: the wallet is shared (manual trades, other bots). A trader's own
++ * bankroll setting cannot see that, so its orders bounce with "not enough
++ * balance". With this row it can skip and say so once instead.
++ */
++import Database from "better-sqlite3";
++import { AssetType, type ClobClient } from "@polymarket/clob-client-v2";
++
++import { CONFIG } from "./config.js";
++import { log } from "./log.js";
++
++export function startWalletCash(client: ClobClient): void {
++  const everyMs = Math.max(15_000, Number(process.env.WALLET_CASH_INTERVAL_MS ?? "60000") || 60_000);
++  const db = new Database(CONFIG.tradesDbPath, { fileMustExist: true });
++  db.pragma("busy_timeout = 5000");
++  db.exec(
++    "CREATE TABLE IF NOT EXISTS clob_wallet_cash (id INTEGER PRIMARY KEY CHECK (id = 1), balance_usd REAL NOT NULL, raw TEXT, ts TEXT NOT NULL)",
++  );
++  const put = db.prepare(
++    "INSERT INTO clob_wallet_cash (id, balance_usd, raw, ts) VALUES (1, ?, ?, ?) " +
++      "ON CONFLICT(id) DO UPDATE SET balance_usd = excluded.balance_usd, raw = excluded.raw, ts = excluded.ts",
++  );
++  let warned = false;
++  const tick = async (): Promise<void> => {
++    try {
++      const bal = (await client.getBalanceAllowance({ asset_type: AssetType.COLLATERAL })) as { balance?: string };
++      const raw = bal?.balance === undefined || bal?.balance === null ? "" : String(bal.balance);
++      const units = Number(raw);
++      if (raw === "" || !Number.isFinite(units) || units < 0) {
++        if (!warned) log.warn({ reply: JSON.stringify(bal).slice(0, 200) }, "CLOB-05: balance read gave no usable figure; cash row left as it was");
++        warned = true;
++        return;
++      }
++      put.run(units / 1e6, raw, new Date().toISOString());
++      warned = false;
++    } catch (err: unknown) {
++      if (!warned) log.warn({ err: (err as Error).message }, "CLOB-05: balance read failed; cash row left as it was");
++      warned = true;
++    }
++  };
++  void tick();
++  const timer = setInterval(() => { void tick(); }, everyMs);
++  timer.unref();
++  log.info({ everyMs }, "CLOB-05: wallet cash publisher started");
++}

@@ -26,6 +26,8 @@ Limits (all enforced here; the wallet is shared with the NBA bot, so nothing on 
                  The size of each trade (--cap) and the halt do not change. Winnings must be claimed for the cash to be there.
   --halt-loss    stop opening trades once realised P&L is at or below -this (default 150)
   --min-shares   Polymarket rejects orders under 5 shares                  (default 5)
+Wallet cash (2026-12-16): in LIVE mode an order is not sent if it costs more than the free cash the order sidecar last read from the wallet
+(table clob_wallet_cash). The level stays available and is tried again each minute; one alert per 6 hours. With no fresh reading the guard is off.
 Winning shares become cash only when they are claimed on polymarket.com; the trader cannot do that.
 This program never sees the wallet key: only the sidecar reads the NBA bot's .env.
 """
@@ -170,6 +172,17 @@ def kv_get(k, default=None):
 def kv_set(k, v): db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 def realised(mode): return db.execute("SELECT COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome IS NOT NULL", (mode,)).fetchone()[0]
 def bankroll_now(mode): r = realised(mode); return a.bankroll + (r if a.compound else min(0.0, r))
+CASH_MAX_AGE = 300; CASH_SAID = {}
+def wallet_cash():
+    """Free cash in the wallet as the order sidecar last read it (table clob_wallet_cash, refreshed every minute), less what this trader has ordered
+    since about that reading. None when there is no reading or it is over 5 minutes old: then the guard is off and orders go out as before."""
+    try: r = db.execute("SELECT balance_usd, ts FROM clob_wallet_cash WHERE id=1").fetchone()
+    except sqlite3.Error: return None
+    try: t = datetime.fromisoformat(r[1].replace("Z", "+00:00")).timestamp(); bal = float(r[0])
+    except Exception: return None
+    if not (0 <= now() - t <= CASH_MAX_AGE): return None
+    recent = db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode='live' AND status IN ('working','filled') AND entry_ts >= ?", (t - 180,)).fetchone()[0]
+    return bal - (recent or 0.0)
 def open_cost(mode): return db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode=? AND outcome IS NULL AND status IN ('working','filled','dry')", (mode,)).fetchone()[0]
 def summary(mode):
     n, w, l, st, pnl = db.execute("SELECT COUNT(*), SUM(outcome=1), SUM(outcome=0), COALESCE(SUM(cost),0), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND cost>0 AND outcome IS NOT NULL", (mode,)).fetchone()
@@ -331,6 +344,13 @@ def step(st):
             avail = bankroll_now(mode) - open_cost(mode)
             if it["cost"] > avail + 1e-6:
                 engine.fill(it, 0.0); ALERT.send(f"skipped {it['cell']} {it['direction']}{it['strike']:g}: ${it['cost']:.2f} wanted but only ${avail:.2f} of the bankroll is free", key=("bankroll", it["cell"])); continue
+            cash = wallet_cash() if mode == "live" else None
+            if cash is not None and it["cost"] * 1.01 > cash + 1e-6:      # the wallet is shared (manual trades, other bots): do not send an order it cannot pay for
+                engine.fill(it, 0.0); engine.seen.discard(it["key"])      # not counted as this level's look: it is tried again each minute while it still qualifies
+                if now() - CASH_SAID.get(it["event_date"], 0) >= 6 * 3600:
+                    CASH_SAID[it["event_date"]] = now(); ALERT.send(f"NOT ORDERED for lack of cash: {it['cell']} {it['direction']}{it['strike']:g} wants ${it['cost']:.2f} but the wallet has ${max(cash, 0):.2f} free. "
+                                                                   "The trader keeps looking and will order when the cash is there (claim winnings or deposit). No more of these alerts for 6 hours.")
+                continue
             place(mode, engine, it)
     for asset in ASSETS:
         if not PRICES.k[asset]: PRICES.refresh(asset)

@@ -1,0 +1,113 @@
+diff -ruN a/trader/clob-ts/package.json b/trader/clob-ts/package.json
+--- a/trader/clob-ts/package.json	2026-12-16 01:08:13.631000202 +0000
++++ b/trader/clob-ts/package.json	2026-12-16 01:08:33.097000211 +0000
+@@ -16,7 +16,7 @@
+     "query": "tsx src/query_order.ts"
+   },
+   "dependencies": {
+-    "@polymarket/clob-client-v2": "^1.0.6",
++    "@polymarket/clob-client-v2": "1.3.2",
+     "better-sqlite3": "^11.7.0",
+     "dotenv": "^16.4.5",
+     "pino": "^9.5.0",
+diff -ruN a/trader/clob-ts/src/market_meta.ts b/trader/clob-ts/src/market_meta.ts
+--- a/trader/clob-ts/src/market_meta.ts	2026-12-16 01:08:13.633000202 +0000
++++ b/trader/clob-ts/src/market_meta.ts	2026-12-16 01:08:33.098000211 +0000
+@@ -21,6 +21,23 @@
+   tickSize:   TickSize;
+   negRisk:    boolean;
+   feeRateBps: number;
++  /** CLOB-04: true when the token belongs to a Polymarket Protocol V2 market
++   *  (order book carries version "v2"). Such an order must be signed for
++   *  Exchange V3, which the SDK does when given `positionID` instead of
++   *  `tokenID`. Signing it the old way is rejected with "invalid POLY_1271
++   *  signature: signature does not match order hash". */
++  isV2:       boolean;
++}
++
++/** CLOB-04: ask the order book which protocol the token trades on. */
++async function fetchIsV2(client: ClobClient, tokenID: string): Promise<boolean> {
++  try {
++    const book = (await client.getOrderBook(tokenID)) as unknown as { version?: string };
++    return book?.version === "v2";
++  } catch (err: unknown) {
++    log.warn({ tokenID, err: (err as Error).message }, "CLOB-04: could not read the book's version; assuming a CTF (v1) market");
++    return false;
++  }
+ }
+ 
+ const cache = new Map<string, MarketMeta>();
+@@ -33,16 +50,17 @@
+   if (hit) return hit;
+ 
+   // Three independent reads; parallelize.
+-  const [tickSize, negRisk, feeRateBps] = await Promise.all([
++  const [tickSize, negRisk, feeRateBps, isV2] = await Promise.all([
+     client.getTickSize(tokenID),
+     client.getNegRisk(tokenID),
+     client.getFeeRateBps(tokenID),
++    fetchIsV2(client, tokenID),
+   ]);
+ 
+-  const meta: MarketMeta = { tickSize, negRisk, feeRateBps };
++  const meta: MarketMeta = { tickSize, negRisk, feeRateBps, isV2 };
+   cache.set(tokenID, meta);
+ 
+-  log.info({ tokenID, tickSize, negRisk, feeRateBps }, "market meta cached");
++  log.info({ tokenID, tickSize, negRisk, feeRateBps, isV2 }, "market meta cached");
+   return meta;
+ }
+ 
+diff -ruN a/trader/clob-ts/src/submit.ts b/trader/clob-ts/src/submit.ts
+--- a/trader/clob-ts/src/submit.ts	2026-12-16 01:08:13.635000202 +0000
++++ b/trader/clob-ts/src/submit.ts	2026-12-16 01:08:33.099000211 +0000
+@@ -194,8 +194,10 @@
+ 
+     const meta = await getMarketMeta(client, row.token_id);
+ 
++    // CLOB-04: a Protocol V2 market's order is signed for Exchange V3; the SDK
++    // picks that path when the asset is given as positionID (same id string).
+     const userOrder = {
+-      tokenID:    row.token_id,
++      ...(meta.isV2 ? { positionID: row.token_id } : { tokenID: row.token_id }),
+       price:      row.price,
+       size:       effectiveSize,
+       side:       sideEnum(row.side),
+diff -ruN a/trader/clob-ts/src/test_v3_order.ts b/trader/clob-ts/src/test_v3_order.ts
+--- a/trader/clob-ts/src/test_v3_order.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/trader/clob-ts/src/test_v3_order.ts	2026-12-16 01:08:33.100000211 +0000
+@@ -0,0 +1,34 @@
++/**
++ * CLOB-04 one-off check: can this wallet place an order on a given token?
++ *
++ *   npx tsx src/test_v3_order.ts <token_id> [price=0.05] [size=20]
++ *
++ * Posts ONE resting BUY far below the market (default 20 shares at 5c = $1.00
++ * if it ever filled), prints Polymarket's answer, then cancels it at once.
++ * It goes through the same getMarketMeta() -> createAndPostOrder() path as the
++ * sidecar, so an accepted order here means the sidecar's signing works for
++ * that market. Run it by hand; nothing calls it.
++ */
++import { OrderType, Side } from "@polymarket/clob-client-v2";
++import { initClient } from "./auth.js";
++import { getMarketMeta } from "./market_meta.js";
++
++async function main(): Promise<void> {
++  const [token, p, s] = process.argv.slice(2);
++  if (!token) { console.log("usage: npx tsx src/test_v3_order.ts <token_id> [price] [size]"); process.exit(2); }
++  const price = p ? Number(p) : 0.05; const size = s ? Number(s) : 20;
++  if (!(price > 0 && price <= 0.10)) { console.log("refusing: price must be 0.10 or less so the order cannot fill"); process.exit(2); }
++  const client = await initClient();
++  const meta = await getMarketMeta(client, token);
++  console.log(`TEST market: protocol ${meta.isV2 ? "V2 (Exchange V3 signing)" : "CTF (old signing)"}, tick ${meta.tickSize}`);
++  const order = { ...(meta.isV2 ? { positionID: token } : { tokenID: token }), price, size, side: Side.BUY, expiration: 0 };
++  const resp = (await client.createAndPostOrder(order, { tickSize: meta.tickSize, negRisk: meta.negRisk }, OrderType.GTC)) as { success?: boolean; orderID?: string; status?: string; error?: string; errorMsg?: string };
++  if (resp?.success && resp.orderID) {
++    console.log(`TEST RESULT: ACCEPTED (status ${resp.status}) - signing works for this market`);
++    const c = (await client.cancelOrder({ orderID: resp.orderID })) as { canceled?: string[]; not_canceled?: unknown };
++    console.log(c?.canceled?.includes(resp.orderID) ? "TEST CLEANUP: order cancelled" : `TEST CLEANUP: CANCEL NOT CONFIRMED - cancel order ${resp.orderID} on polymarket.com. Reply: ${JSON.stringify(c).slice(0, 300)}`);
++  } else {
++    console.log(`TEST RESULT: REJECTED - ${JSON.stringify(resp).slice(0, 400)}`);
++  }
++}
++main().then(() => process.exit(0)).catch((e) => { console.log(`TEST RESULT: ERROR - ${(e as Error).message}`); process.exit(1); });
