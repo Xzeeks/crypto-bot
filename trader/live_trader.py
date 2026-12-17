@@ -85,8 +85,13 @@ ALERT = Lark(a.lark)
 class Candles:
     def __init__(self): self.k = {s: {} for s in ASSETS}; self.dc = {s: {} for s in ASSETS}
     def _get(self, asset, start, limit=1000):
-        r = requests.get(BINANCE, params={"symbol": SYMBOL[asset], "interval": "1m", "startTime": int(start) * 1000, "limit": limit}, timeout=15); r.raise_for_status()
-        return [(int(x[0]) // 1000, float(x[2]), float(x[3]), float(x[4])) for x in r.json()]
+        for attempt in range(3):                             # a one-off server error or timeout is retried twice (2 s apart) before the tick is given up
+            try:
+                r = requests.get(BINANCE, params={"symbol": SYMBOL[asset], "interval": "1m", "startTime": int(start) * 1000, "limit": limit}, timeout=15); r.raise_for_status()
+                return [(int(x[0]) // 1000, float(x[2]), float(x[3]), float(x[4])) for x in r.json()]
+            except (requests.RequestException, ValueError):
+                if attempt == 2: raise
+                time.sleep(2)
     def ensure(self, asset, t0, t1):
         """Make sure every finished minute in [t0, t1) is held."""
         t0 = int(t0) // 60 * 60; k = self.k[asset]; t = t0
