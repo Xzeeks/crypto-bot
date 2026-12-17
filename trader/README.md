@@ -1,6 +1,11 @@
 # Live trader (filter v1, $500 bankroll, $50 cap)
 
-> **Current deployment (13 Dec 2026): $13 starter book.** `deploy/crypto-trader.service` runs `--bankroll 13 --cap 6 --halt-loss 5`:
+> **Current deployment (17 Dec 2026): automatic size.** `deploy/crypto-trader.service` runs `--auto-size --slots 4 --share 1.0 --cap-max 50`:
+> in LIVE mode each trade is a quarter of the wallet (free cash the order sidecar reads + this trader's open trades), at most $50, at least $5
+> (so the wallet must hold $20 or more). It is recalculated every minute. The trader stops after ANY losing trade; resume with
+> `ssh nba-droplet "touch /root/crypto-bot/RESUME_CRYPTO"`. `--bankroll`, `--compound` and `--halt-loss` are ignored in this mode; dry mode still uses `--cap`.
+>
+> Earlier: **$13 starter book (13 Dec 2026).** `deploy/crypto-trader.service` runs `--bankroll 13 --cap 6 --halt-loss 5`:
 > two trades of about $6 at a time (the first two v1 signals; later ones are skipped with an alert), and no new trades once the
 > live book is down $5 or more overall. The $500 / $50 / -$150 figures below describe the design size; to return to it, change
 > those three numbers in the service file and restart.

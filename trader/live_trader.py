@@ -26,6 +26,12 @@ Limits (all enforced here; the wallet is shared with the NBA bot, so nothing on 
                  The size of each trade (--cap) and the halt do not change. Winnings must be claimed for the cash to be there.
   --halt-loss    stop opening trades once realised P&L is at or below -this (default 150)
   --min-shares   Polymarket rejects orders under 5 shares                  (default 5)
+Automatic size (--auto-size, 2026-12-17; LIVE mode only, dry mode keeps --cap):
+  size of a trade = --share x wallet / --slots, never above --cap-max, where wallet = the free cash the order sidecar last read + what this
+  trader's own open trades cost. It is worked out again every minute, so it follows deposits, withdrawals, manual trades and the trader's own
+  results. Winnings count only once they are claimed. Under --cap-min a trade, or with no wallet reading under 5 minutes old, nothing is ordered.
+  --bankroll, --compound and --halt-loss are not used: the trader stops after ANY losing trade and stays stopped until the file --resume-file
+  is created (touch it; the trader removes it and says so).
 Wallet cash (2026-12-16): in LIVE mode an order is not sent if it costs more than the free cash the order sidecar last read from the wallet
 (table clob_wallet_cash). The level stays available and is tried again each minute; one alert per 6 hours. With no fresh reading the guard is off.
 Winning shares become cash only when they are claimed on polymarket.com; the trader cannot do that.
@@ -44,6 +50,8 @@ ap.add_argument("--mode-file", default="/root/crypto-bot/data/trader_mode"); ap.
 ap.add_argument("--lark", default=os.path.expanduser("~/.config/crypto_trader/lark.json"))
 ap.add_argument("--assets", default="ethereum,bitcoin"); ap.add_argument("--cap", type=float, default=50); ap.add_argument("--bankroll", type=float, default=500); ap.add_argument("--compound", action="store_true", help="realised profits are added to the bankroll (losses always reduce it)")
 ap.add_argument("--halt-loss", type=float, default=150); ap.add_argument("--min-shares", type=float, default=5); ap.add_argument("--fee-rate", type=float, default=0.01, help="dry mode only; live fees come from the fills")
+ap.add_argument("--auto-size", action="store_true", help="LIVE only: size each trade from the wallet (see the docstring)"); ap.add_argument("--slots", type=int, default=4); ap.add_argument("--share", type=float, default=1.0)
+ap.add_argument("--cap-max", type=float, default=50); ap.add_argument("--cap-min", type=float, default=5); ap.add_argument("--resume-file", default="/root/crypto-bot/RESUME_CRYPTO")
 ap.add_argument("--fill-wait", type=float, default=8, help="seconds to leave a live order on the book before cancelling the rest")
 ap.add_argument("--max-tick-age", type=float, default=90, help="ignore a logger snapshot older than this many seconds")
 ap.add_argument("--status", action="store_true"); ap.add_argument("--test-alert", action="store_true")
@@ -188,6 +196,14 @@ def wallet_cash():
     if not (0 <= now() - t <= CASH_MAX_AGE): return None
     recent = db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode='live' AND status IN ('working','filled') AND entry_ts >= ?", (t - 180,)).fetchone()[0]
     return bal - (recent or 0.0)
+def auto_cap():
+    """-> (size of a trade, wallet, free cash) from the latest wallet reading, or None without a fresh reading."""
+    free = wallet_cash()
+    if free is None: return None
+    wallet = max(0.0, free) + open_cost("live")
+    return math.floor(min(a.cap_max, a.share * wallet / a.slots) * 100 + 1e-9) / 100, wallet, free
+def losses_since_resume(mode):
+    return db.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome=0 AND cost>0 AND settled_ts > ?", (mode, float(kv_get("halt_reset", 0) or 0))).fetchone()
 def open_cost(mode): return db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode=? AND outcome IS NULL AND status IN ('working','filled','dry')", (mode,)).fetchone()[0]
 def summary(mode):
     n, w, l, st, pnl = db.execute("SELECT COUNT(*), SUM(outcome=1), SUM(outcome=0), COALESCE(SUM(cost),0), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND cost>0 AND outcome IS NOT NULL", (mode,)).fetchone()
@@ -323,6 +339,10 @@ def step(st):
     if m != st["mode"]:
         st["mode"] = m; st["engine"] = make_engine(m); ALERT.send(f"mode changed to {m.upper()}. {summary(m)}"); event("mode", mode=m)
     mode, engine = st["mode"], st["engine"]
+    if os.path.exists(a.resume_file):
+        try: os.remove(a.resume_file)
+        except OSError: pass
+        kv_set("halt_reset", now()); db.commit(); ALERT.send("resume file seen: earlier losses no longer hold the trader. It stops again after the next losing trade."); event("resume")
     killed = os.path.exists(a.kill_file)
     if killed: ALERT.send(f"kill file present ({a.kill_file}): no new orders", key="kill", every=6 * 3600)
     sweep_working(engine if mode == "live" else None)
@@ -341,12 +361,25 @@ def step(st):
         names = [c[0] for c in cur.description]; rows = [dict(zip(names, r)) for r in cur.fetchall()]
         for r in rows: r["window_start"] = max(midnight(r["event_date"]), r.pop("created_ts") or 0)
         if killed: continue
-        if realised(mode) <= -a.halt_loss:
+        auto = a.auto_size and mode == "live"
+        if auto:
+            n_lost, lost = losses_since_resume(mode)
+            if n_lost:
+                ALERT.send(f"HALTED after a losing trade ({n_lost} lost, ${lost:+,.2f}). No new live trades until you have reviewed it. To resume: ssh nba-droplet \"touch {a.resume_file}\"", key=("halt", mode), every=12 * 3600); continue
+        elif realised(mode) <= -a.halt_loss:
             ALERT.send(f"HALTED: realised P&L ${realised(mode):+,.2f} is at or below -${a.halt_loss:g}. No new {mode} trades until this is reviewed.", key=("halt", mode), every=12 * 3600); continue
         if mode == "live" and not sidecar_alive():
             ALERT.send("the order sidecar's heartbeat is stale: no live orders are being placed", key="sidecar"); continue
+        if auto:
+            ac = auto_cap()
+            if ac is None:
+                ALERT.send("no wallet reading under 5 minutes old: no live orders are being placed (the order sidecar publishes it every minute)", key="no_wallet", every=6 * 3600); continue
+            if ac[0] < a.cap_min:
+                ALERT.send(f"the wallet is too small to trade: ${ac[1]:,.2f} gives ${ac[0]:.2f} a trade, under the ${a.cap_min:g} minimum. Nothing is ordered until it grows.", key="small_wallet", every=6 * 3600); continue
+            if abs(ac[0] - st.get("cap_said", -1)) >= 0.05 * max(ac[0], 1): log.info("auto size: $%.2f a trade (wallet $%.2f, free cash $%.2f)", *ac); st["cap_said"] = ac[0]
+            engine.cap = ac[0]
         for it in engine.candidates(asset, rows, ts):
-            avail = bankroll_now(mode) - open_cost(mode)
+            avail = float("inf") if auto else bankroll_now(mode) - open_cost(mode)      # with automatic size the wallet itself is the limit (the cash check below)
             if it["cost"] > avail + 1e-6:
                 engine.fill(it, 0.0); ALERT.send(f"skipped {it['cell']} {it['direction']}{it['strike']:g}: ${it['cost']:.2f} wanted but only ${avail:.2f} of the bankroll is free", key=("bankroll", it["cell"])); continue
             cash = wallet_cash() if mode == "live" else None
@@ -375,7 +408,10 @@ def start():
     mode = get_mode()
     st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
     today = datetime.fromtimestamp(now(), NY).date().isoformat(); nxt = min((d for d in FED if d >= today), default=None)
-    ALERT.send(f"started in {mode.upper()} mode: v1, cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}{' + realised profit (now $%.2f)' % bankroll_now(mode) if a.compound else ''}, halt at -${a.halt_loss:g}; "
+    ac = auto_cap() if a.auto_size else None
+    sizing = (f"AUTOMATIC SIZE in live mode: {a.share:.0%} of the wallet / {a.slots} a trade, at most ${a.cap_max:g}" + (f" (now ${ac[0]:.2f} a trade on a wallet of ${ac[1]:,.2f})" if ac else " (no wallet reading yet)") + f"; stops after any losing trade; dry mode ${a.cap:g} a trade"
+              if a.auto_size else f"cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}{' + realised profit (now $%.2f)' % bankroll_now(mode) if a.compound else ''}, halt at -${a.halt_loss:g}")
+    ALERT.send(f"started in {mode.upper()} mode: v1, {sizing}; "
                f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}); rules on: {', '.join(sorted(RULES))}" + (f"; OFF: {', '.join(OFF)}" if OFF else "") + (f"; touch levels at least {MOVES:g} typical moves away" if MOVES else "") + f".\n{summary('live')}\n{summary('dry')}")
     return st
 
