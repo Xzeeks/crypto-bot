@@ -124,6 +124,10 @@ def zscore(code, pct, rv): return pct / (rv / np.sqrt(365) * np.sqrt(H3[code] / 
 # typical moves away for the time LEFT at the snapshot (one typical move = rv / sqrt(365), scaled by sqrt(hours left / 24)). It only tightens v1.
 MOVES = dict(k=2.25, frozen="2026-12-13")          # set to 2.25 on the day it was frozen, after 2.0 / 2.25 / 2.5 were compared; no forward day had been seen
 if a.moves_k is not None: MOVES["k"] = a.moves_k
+# Add-on candidate (section 14), frozen 2026-12-17 after c52_double_down.py: after a section-13 trade, ONE further purchase of the same level at the
+# first later snapshot where it STILL passes the whole rule (v1's band, window and 24h condition, at least MOVES["k"] typical moves away) and No can be
+# bought at least ADDON["d"] below the price paid first. The limit of the add-on is that lower price; it has its own cap (the same $ as a trade).
+ADDON = dict(d=0.02, frozen="2026-12-17")
 def moves_left(pct, hours, rv): return pct / (rv / math.sqrt(365) * math.sqrt(hours / 24)) if rv is not None and rv == rv and rv > 0 and hours > 0 else np.nan
 def passes(strategy, code, asset, pct, tg, hours=None):
     if strategy == "none": return True
@@ -149,7 +153,7 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 con = sqlite3.connect(a.db)
-trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows = [], [], set(), [], [], [], [], []
+trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows, addon_rows = [], [], set(), [], [], [], [], [], []
 stale_n = {}
 for asset in ("ethereum", "bitcoin"):
     K = load_k(asset); RNG = None; DV = load_dvol(asset) if MODEL_IV else None
@@ -222,16 +226,25 @@ for asset in ("ethereum", "bitcoin"):
                 ok = np.array([passes(sname, c["code"], asset, p_, tg_, h_) for p_, tg_, h_ in zip(qq.pct, tags, qq.hours)], dtype=bool)
                 if not ok.any(): continue
                 sel_ = qq[ok]; tsel = [tg_ for tg_, o_ in zip(tags, ok) if o_]
-                seen, spent7 = set(), {}
+                seen, spent7 = set(), {}; base14 = {}
                 for r, tg_ in zip(sel_.itertuples(), tsel):
                     k_ = (r.event_date, r.direction, r.strike)
-                    if k_ in seen: continue
+                    if k_ in seen:
+                        if sname == "v1m" and c["code"] in ("sellDn", "sellUp") and base14.get(k_) and r.ts > base14[k_][0] and r.best_bid is not None and 1 - r.best_bid <= base14[k_][1] - ADDON["d"] + EPS:     # section 14
+                            lim14 = base14[k_][1] - ADDON["d"]; cost, shares = walk(r, c["side"], lim14, a.cap)
+                            if cost > 0:
+                                o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else 1 - o; vw = cost / shares; fee = shares * a.fee_rate * vw * (1 - vw)
+                                addon_rows.append(dict(cell=name, asset=asset, code=c["code"], event=r.event_date, market=f"{r.direction}{r.strike:g}", base_entry=base14[k_][2], base_px=round(base14[k_][1], 4), entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"),
+                                                       mins_after=round((r.ts - base14[k_][0]) / 60), hrs=round(r.hours, 2), pct=round(r.pct, 2), mv=round(moves_left(r.pct, r.hours, tg_["rv"]), 2), vwap=round(vw, 4), usd=cost, fee=fee, win=win, pnl=None if win is None else shares * win - cost, r24=tg_["r24"]))
+                                base14[k_] = None                    # one add-on per trade
+                        continue
                     seen.add(k_)
                     cost, shares = walk(r, c["side"], c["limit"], a.cap - spent7.get(r.event_date, 0.0))
                     if cost <= 0: continue
                     spent7[r.event_date] = spent7.get(r.event_date, 0.0) + cost
                     o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else (o if c["side"] == "yes" else 1 - o)
                     vw = cost / shares; fee = shares * a.fee_rate * vw * (1 - vw)
+                    if sname == "v1m": base14[k_] = (r.ts, vw, datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"))
                     strat.append(dict(strategy=sname, cell=name, asset=asset, code=c["code"], side=c["side"], hrs=round(r.hours, 2), rv=tg_["rv"], event=r.event_date, market=f"{r.direction}{r.strike:g}", entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"),
                                       waited_min=round((r.ts - first_ts[k_]) / 60), pct=round(r.pct, 2), z=round(zscore(c["code"], r.pct, tg_["rv"]), 2), vwap=round(vw, 4), usd=cost, fee=fee, win=win,
                                       pnl=None if win is None else shares * win - cost, r24=tg_["r24"], trend=tg_["trend"], dow=tg_["dow"]))
@@ -555,6 +568,24 @@ if len(S7) and (S7.strategy == "v1m").any():
     if len(gone): print("\nv1 trades it skips (never far enough inside the window and price limit):"); print(gone[["cell", "event", "market", "entry", "hrs", "pct", "mv", "rv", "vwap", "usd", "win", "net"]].round(2).to_string(index=False))
     if a.trades: print("\nevery v1 + moves trade:"); print(T13[T13.strategy == "v1m"][["cell", "event", "dow", "market", "entry", "hrs", "pct", "mv", "rv", "r24", "vwap", "usd", "win"]].round(3).to_string(index=False))
 else: print("no trades")
+
+# ---------- 14. the add-on candidate ----------
+print(f"\n=== 14. ADD-ON CANDIDATE (frozen {ADDON['frozen']}; event-days after that are out of sample) ===")
+print(f"After a section-13 trade: ONE more purchase of the same level, up to ${a.cap:g}, at the first later snapshot where the level still passes the whole rule (still at least")
+print(f"{MOVES['k']:g} typical moves away for the time left) and No is on offer at least {ADDON['d'] * 100:g}c below the price first paid. An add-on wins or loses with its base trade, so a losing")
+print("base trade with an add-on costs twice: read the 'lost' column and the worst day, not the total.")
+S14 = pd.DataFrame(addon_rows)
+if len(S14):
+    R14 = S14.dropna(subset=["pnl"]).copy(); R14["net"] = R14.pnl - R14.fee; rows = []; B14 = S7[(S7.strategy == "v1m") & S7.code.isin(["sellDn", "sellUp"])].dropna(subset=["pnl"]).copy(); B14["net"] = B14.pnl - B14.fee
+    for lab, m, mb in (("whole period", np.ones(len(R14), bool), np.ones(len(B14), bool)), (f"forward only (after {ADDON['frozen']})", (R14.event > ADDON["frozen"]).values, (B14.event > ADDON["frozen"]).values)):
+        x = R14[m]; bb = B14[mb]; both = pd.concat([bb.groupby("event").net.sum(), x.groupby("event").net.sum()], axis=1).fillna(0).sum(axis=1)
+        rows.append(dict(period=lab, base_trades=len(bb), base_lost=int((bb.win == 0).sum()), base_net=round(bb.net.sum(), 2), addons=len(x), addons_lost=int((x.win == 0).sum()) if len(x) else 0, addon_staked=round(x.usd.sum()) if len(x) else 0,
+                         addon_avg_price=round(np.average(x.vwap, weights=x.usd), 4) if len(x) else None, addon_net=round(x.net.sum(), 2) if len(x) else 0.0, addon_roi=f"{x.net.sum() / x.usd.sum():+.1%}" if len(x) else "",
+                         base_worst_day=round(bb.groupby("event").net.sum().min(), 2) if len(bb) else None, with_addons_worst_day=round(both.min(), 2) if len(both) else None))
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("\nevery add-on:"); print(S14[["cell", "event", "market", "base_entry", "base_px", "entry", "mins_after", "hrs", "pct", "mv", "vwap", "usd", "win", "pnl"]].round(3).to_string(index=False))
+    S14.to_pickle(os.path.join(a.data_dir, "c11_addon.pkl"))
+else: print("no add-ons yet")
 
 # ---------- 12. the downside-Yes candidate ----------
 S12 = pd.DataFrame(dny_rows)
