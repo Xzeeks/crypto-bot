@@ -22,6 +22,7 @@ add "options check"            "$D/c23_options_shadow.txt" "$P $S/c23_options_sh
 add "copy tracker (paper)"     "$D/c46_copy_tracker.txt" "$P $S/c46_copy_tracker.py"
 for PAIR in SOLUSDT:sol XRPUSDT:xrp BTCUSDT:btc ETHUSDT:eth; do add "${PAIR%%:*} hourly prices" "" "$P $S/c48_hourly_klines.py --symbol ${PAIR%%:*} --out $D/${PAIR##*:}_hourly.duckdb"; done
 add "monthly ladders (paper)"  "$D/c49_period_paper.txt" "$P $S/c49_period_paper.py"
+add "live against its rule"    "$D/c54_live_vs_shadow.txt" "$P $S/c54_live_vs_shadow.py"
 N=${#CMDS[@]}; T0=$(date +%s)
 for ((i = 0; i < N; i++)); do
   printf "\r\033[K[%3d%%] step %d of %d: %s" $(( i * 100 / N )) $(( i + 1 )) "$N" "${LABELS[$i]}"
