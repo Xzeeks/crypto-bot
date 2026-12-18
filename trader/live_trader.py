@@ -196,6 +196,22 @@ def wallet_cash():
     if not (0 <= now() - t <= CASH_MAX_AGE): return None
     recent = db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode='live' AND status IN ('working','filled') AND entry_ts >= ?", (t - 180,)).fetchone()[0]
     return bal - (recent or 0.0)
+MISSED = set()
+def report_missed(engine, asset, rows, ts, why, size=None):
+    """The trader may not order (no funds, no wallet reading, or halted) but keeps looking: say once per level what it would have bought.
+    Nothing is ordered and nothing is used up: the level stays available, so it is ordered later if the block lifts while it still qualifies."""
+    keep = engine.cap; engine.cap = max(a.cap_min, size or 0.0)
+    try:
+        for it in engine.candidates(asset, rows, ts):
+            engine.fill(it, 0.0); engine.seen.discard(it["key"])
+            if it["key"] in MISSED: continue
+            MISSED.add(it["key"]); event("missed", why=why, cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], price=round(it["best_px"], 4), pct=round(it["pct"], 2), hours=round(it["hours"], 2), moves=None if it["moves"] is None else round(it["moves"], 2))
+            ALERT.send(f"MISSED ({why}): {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) - No at {it['best_px']:.3f}, {it['pct']:.1f}% away" + (f", {it['moves']:.2f} moves" if it["moves"] is not None else "") + f", {it['hours']:.1f}h left. "
+                       "Not ordered. It will be ordered if that changes while the level still qualifies.")
+    finally: engine.cap = keep
+def missed_line(ed):
+    n = db.execute("SELECT COUNT(*) FROM events WHERE kind='missed' AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
+    return f"\nMISSED (seen but not ordered): {n}" if n else ""
 def auto_cap():
     """-> (size of a trade, wallet, free cash) from the latest wallet reading, or None without a fresh reading."""
     free = wallet_cash()
@@ -365,7 +381,8 @@ def step(st):
         if auto:
             n_lost, lost = losses_since_resume(mode)
             if n_lost:
-                ALERT.send(f"HALTED after a losing trade ({n_lost} lost, ${lost:+,.2f}). No new live trades until you have reviewed it. To resume: ssh nba-droplet \"touch {a.resume_file}\"", key=("halt", mode), every=12 * 3600); continue
+                ALERT.send(f"HALTED after a losing trade ({n_lost} lost, ${lost:+,.2f}). No new live trades until you have reviewed it. To resume: ssh nba-droplet \"touch {a.resume_file}\"", key=("halt", mode), every=12 * 3600)
+                report_missed(engine, asset, rows, ts, "halted after a loss"); continue
         elif realised(mode) <= -a.halt_loss:
             ALERT.send(f"HALTED: realised P&L ${realised(mode):+,.2f} is at or below -${a.halt_loss:g}. No new {mode} trades until this is reviewed.", key=("halt", mode), every=12 * 3600); continue
         if mode == "live" and not sidecar_alive():
@@ -373,9 +390,11 @@ def step(st):
         if auto:
             ac = auto_cap()
             if ac is None:
-                ALERT.send("no wallet reading under 5 minutes old: no live orders are being placed (the order sidecar publishes it every minute)", key="no_wallet", every=6 * 3600); continue
+                ALERT.send("no wallet reading under 5 minutes old: no live orders are being placed (the order sidecar publishes it every minute)", key="no_wallet", every=6 * 3600)
+                report_missed(engine, asset, rows, ts, "no wallet reading"); continue
             if ac[0] < a.cap_min:
-                ALERT.send(f"the wallet is too small to trade: ${ac[1]:,.2f} gives ${ac[0]:.2f} a trade, under the ${a.cap_min:g} minimum. Nothing is ordered until it grows.", key="small_wallet", every=6 * 3600); continue
+                ALERT.send(f"the wallet is too small to trade: ${ac[1]:,.2f} gives ${ac[0]:.2f} a trade, under the ${a.cap_min:g} minimum. Nothing is ordered until it grows, but the trader keeps looking and reports what it would have bought.", key="small_wallet", every=6 * 3600)
+                report_missed(engine, asset, rows, ts, "wallet too small"); continue
             if abs(ac[0] - st.get("cap_said", -1)) >= 0.05 * max(ac[0], 1): log.info("auto size: $%.2f a trade (wallet $%.2f, free cash $%.2f)", *ac); st["cap_said"] = ac[0]
             engine.cap = ac[0]
         for it in engine.candidates(asset, rows, ts):
@@ -385,9 +404,10 @@ def step(st):
             cash = wallet_cash() if mode == "live" else None
             if cash is not None and it["cost"] * 1.01 > cash + 1e-6:      # the wallet is shared (manual trades, other bots): do not send an order it cannot pay for
                 engine.fill(it, 0.0); engine.seen.discard(it["key"])      # not counted as this level's look: it is tried again each minute while it still qualifies
-                if now() - CASH_SAID.get(it["event_date"], 0) >= 6 * 3600:
-                    CASH_SAID[it["event_date"]] = now(); ALERT.send(f"NOT ORDERED for lack of cash: {it['cell']} {it['direction']}{it['strike']:g} wants ${it['cost']:.2f} but the wallet has ${max(cash, 0):.2f} free. "
-                                                                   "The trader keeps looking and will order when the cash is there (claim winnings or deposit). No more of these alerts for 6 hours.")
+                if it["key"] not in MISSED:                              # once per level (2026-12-18; it was once per 6 hours)
+                    MISSED.add(it["key"]); event("missed", why="not enough free cash", cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], price=round(it["best_px"], 4), pct=round(it["pct"], 2), hours=round(it["hours"], 2), moves=None if it["moves"] is None else round(it["moves"], 2))
+                    ALERT.send(f"MISSED (not enough free cash): {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) wants ${it['cost']:.2f} at {it['best_px']:.3f} but the wallet has ${max(cash, 0):.2f} free. "
+                               "Not ordered. It will be ordered if the cash arrives while the level still qualifies (claim winnings or deposit).")
                 continue
             place(mode, engine, it)
     for asset in ASSETS:
@@ -397,7 +417,7 @@ def step(st):
     done = ((datetime.fromtimestamp(now(), NY) - timedelta(minutes=10)).date() - timedelta(days=1)).isoformat()
     if kv_get("summary_day") is None: kv_set("summary_day", done)                 # first start: nothing to report yet
     elif kv_get("summary_day") != done:
-        ALERT.send(f"daily summary for {done}:\n{day_line('live', done)}\n{day_line('dry', done)}\nto date:\n{summary('live')}\n{summary('dry')}"); kv_set("summary_day", done)
+        ALERT.send(f"daily summary for {done}:\n{day_line('live', done)}\n{day_line('dry', done)}{missed_line(done)}\nto date:\n{summary('live')}\n{summary('dry')}"); kv_set("summary_day", done)
     today = datetime.fromtimestamp(now(), NY).date()
     if today.isoformat() in FED: ALERT.send(f"Fed decision day ({today}): sell-upside takes no trades today", key=("fed", today.isoformat()), every=86400)
     if not any(d > (today + timedelta(days=45)).isoformat() for d in FED):
