@@ -18,8 +18,8 @@ c = sqlite3.connect(f"file:{P('trader.sqlite')}?mode=ro", uri=True); SH = {"bitc
 L = pd.read_sql("SELECT code, asset, event_date AS event, direction, strike, cost, shares, avg_px, outcome, pnl, COALESCE(note, '') AS note FROM positions WHERE mode='live'", c)
 L["cell"] = L.asset.map(SH) + " " + L.code; L["market"] = [f"{d}{k:g}" for d, k in zip(L.direction, L.strike)]
 T = pd.read_pickle(P("c11_trades.pkl")); ALLS = T[T.strategy == "v1m"].copy(); S = ALLS[ALLS.code.isin(["sellUp", "sellDn"]) & (ALLS.event >= a.since)].sort_values("entry").groupby(["cell", "event"], as_index=False).first(); S["ret"] = S.pnl / S.usd
-ev = pd.read_sql("SELECT ts, kind, detail FROM events WHERE kind IN ('missed', 'second_seen')", c); E = pd.DataFrame([dict(ts=t, kind=k, **json.loads(d)) for t, k, d in zip(ev.ts, ev.kind, ev.detail)]) if len(ev) else pd.DataFrame(columns=["ts", "kind", "cell", "event_date", "direction", "strike", "why", "price", "moves", "hours"])
-why_ev = {(r.cell, r.event_date): r.why for r in E[E.kind == "missed"].itertuples()} if len(E) else {}
+ev = pd.read_sql("SELECT ts, kind, detail FROM events WHERE kind IN ('missed', 'second_seen', 'last_look_stop')", c); E = pd.DataFrame([dict(ts=t, kind=k, **json.loads(d)) for t, k, d in zip(ev.ts, ev.kind, ev.detail)]) if len(ev) else pd.DataFrame(columns=["ts", "kind", "cell", "event_date", "direction", "strike", "why", "price", "moves", "hours"])
+why_ev = {(r.cell, r.event_date): ("last look: " if r.kind == "last_look_stop" else "") + str(r.why) for r in E[E.kind.isin(["missed", "last_look_stop"])].itertuples()} if len(E) else {}
 live = L[L.cost > 0]; rej = L[L.cost == 0].groupby(["cell", "event"]).note.first().to_dict()
 m = S.merge(live[["cell", "event", "market", "cost", "avg_px", "pnl"]].rename(columns={"market": "live_market", "cost": "live_cost", "avg_px": "live_px", "pnl": "live_pnl"}), on=["cell", "event"], how="left")
 def why(r):

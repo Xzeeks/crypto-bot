@@ -32,6 +32,12 @@ Automatic size (--auto-size, 2026-12-17; LIVE mode only, dry mode keeps --cap):
   results. Winnings count only once they are claimed. Under --cap-min a trade, or with no wallet reading under 5 minutes old, nothing is ordered.
   --bankroll, --compound and --halt-loss are not used: the trader stops after ANY losing trade and stays stopped until the file --resume-file
   is created (touch it; the trader removes it and says so).
+Last look (--last-look, 2026-12-18; LIVE mode only): a snapshot is 10-15 seconds old by the time its order is queued, and a touch is only seen once
+  its one-minute candle has finished. So just before an order is queued the trader reads (1) Binance's price now: the level must still be inside the
+  rule's nearer distance limit and still at least the required typical moves away for the time now left, each with --last-look-slack (0.25) of tolerance for ordinary jitter; (2) Polymarket's book for the token now: it
+  must still be on offer at or under the order's limit, and not more than --last-look-drop (3c) cheaper than in the snapshot (a sudden drop means
+  something has happened). If either fails, or either cannot be read, nothing is ordered on this tick; the level stays available and the whole rule
+  is run again on the next snapshot. One alert per level.
 Wallet cash (2026-12-16): in LIVE mode an order is not sent if it costs more than the free cash the order sidecar last read from the wallet
 (table clob_wallet_cash). The level stays available and is tried again each minute; one alert per 6 hours. With no fresh reading the guard is off.
 Winning shares become cash only when they are claimed on polymarket.com; the trader cannot do that.
@@ -41,7 +47,7 @@ import argparse, json, logging, math, os, sqlite3, sys, time
 from datetime import datetime, timedelta, timezone
 import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from trader.core import CELLS, Engine, NY, SHORT, load_fed_days, load_min_moves, load_rules, midnight, window_end
+from trader.core import CELLS, Engine, NY, SHORT, load_fed_days, load_min_moves, load_rules, midnight, moves_away, window_end
 from trader import queue_schema
 
 ap = argparse.ArgumentParser()
@@ -52,6 +58,7 @@ ap.add_argument("--assets", default="ethereum,bitcoin"); ap.add_argument("--cap"
 ap.add_argument("--halt-loss", type=float, default=150); ap.add_argument("--min-shares", type=float, default=5); ap.add_argument("--fee-rate", type=float, default=0.01, help="dry mode only; live fees come from the fills")
 ap.add_argument("--auto-size", action="store_true", help="LIVE only: size each trade from the wallet (see the docstring)"); ap.add_argument("--slots", type=int, default=4); ap.add_argument("--share", type=float, default=1.0)
 ap.add_argument("--cap-max", type=float, default=50); ap.add_argument("--cap-min", type=float, default=5); ap.add_argument("--resume-file", default="/root/crypto-bot/RESUME_CRYPTO")
+ap.add_argument("--last-look", action="store_true", help="LIVE only: re-check the price and the book just before each order (see the docstring)"); ap.add_argument("--last-look-drop", type=float, default=0.03); ap.add_argument("--last-look-slack", type=float, default=0.25, help="how far inside the rule's limits (in % of price, and in typical moves) the fresh price may be before the order is held")
 ap.add_argument("--fill-wait", type=float, default=8, help="seconds to leave a live order on the book before cancelling the rest")
 ap.add_argument("--max-tick-age", type=float, default=90, help="ignore a logger snapshot older than this many seconds")
 ap.add_argument("--status", action="store_true"); ap.add_argument("--test-alert", action="store_true")
@@ -203,7 +210,30 @@ def wallet_cash():
         except Exception: ft = (ets_ or 0) + 120                       # no finish time recorded: assume it filled within two minutes of the snapshot
         if ft > t - 10: recent += cost_ or 0.0
     return bal - (recent or 0.0)
-MISSED = set(); SECOND_SAID = set()
+MISSED = set(); SECOND_SAID = set(); LOOK_SAID = set()
+TICKER = "https://data-api.binance.vision/api/v3/ticker/price"; CLOB_BOOK = "https://clob.polymarket.com/book"
+def live_spot(asset): return float(requests.get(TICKER, params={"symbol": SYMBOL[asset]}, timeout=5).json()["price"])
+def live_best_ask(token):
+    r = requests.get(CLOB_BOOK, params={"token_id": token}, timeout=5); r.raise_for_status(); asks = [float(x["price"]) for x in r.json().get("asks", []) if float(x.get("size", 0)) > 0]
+    return min(asks) if asks else None
+def last_look(it):
+    """-> (ok, reason, details). Fresh price and fresh book just before a live order; see the docstring."""
+    t0 = time.time(); d = {}
+    try: spot = live_spot(it["asset"]); ask = live_best_ask(it["token"])
+    except Exception as e: return False, f"could not read the price or the book ({type(e).__name__})", d
+    c = next(x for x in CELLS if x["code"] == it["code"]); plo = (c["pct"][it["asset"]] if isinstance(c["pct"], dict) else c["pct"])[0]
+    hours = (window_end(it["event_date"]) - now()) / 3600; pct = (it["strike"] - spot) / spot * 100 if it["direction"] == "↑" else (spot - it["strike"]) / spot * 100
+    mv = moves_away(pct, hours, PRICES.rv(it["asset"], datetime.fromtimestamp(int(now()), NY).date())) if MOVES else None
+    d.update(spot=spot, ask=ask, pct=round(pct, 2), moves=None if mv is None else round(mv, 2), snap_spot=it["spot"], snap_px=it["best_px"], ms=round((time.time() - t0) * 1000))
+    # a trade is taken the first minute it qualifies, so it starts on the edge of the rule and ordinary jitter (about 0.05% a minute) would push it back and forth:
+    # the fresh price is allowed --last-look-slack inside each limit. A real move toward the level in those seconds is far bigger than that.
+    sl = a.last_look_slack
+    if pct < plo - sl - 1e-9: return False, f"the price moved toward the level: now {pct:.2f}% away against the rule's {plo:g}% (it was {it['pct']:.2f}% in the snapshot)", d
+    if MOVES and (mv is None or mv < MOVES - sl - 1e-9): return False, f"the price moved toward the level: now {'?' if mv is None else format(mv, '.2f')} typical moves away against the rule's {MOVES:g}", d
+    if ask is None: return False, "nothing is on offer in the book now", d
+    if ask > it["limit_px"] + 1e-9: return False, f"the book moved away: now {ask:.3f}, above the order's limit {it['limit_px']:.3f}", d
+    if ask < it["best_px"] - a.last_look_drop - 1e-9: return False, f"the price dropped suddenly: {ask:.3f} now against {it['best_px']:.3f} in the snapshot", d
+    return True, "", d
 def report_second(x, first=None):
     """REPORT ONLY (2026-12-18): a second level of a rule, asset and day that passes the whole live rule after the first trade. Never ordered. One alert per rule, asset and day,
     the same as section 15 of the shadow review, so that it can be judged in Lark before it is ever made real."""
@@ -225,7 +255,7 @@ def report_missed(engine, asset, rows, ts, why, size=None):
                        "Not ordered. It will be ordered if that changes while the level still qualifies.")
     finally: engine.cap = keep; engine.over.clear()
 def missed_line(ed):
-    n = db.execute("SELECT COUNT(*) FROM events WHERE kind='missed' AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
+    n = db.execute("SELECT COUNT(*) FROM events WHERE kind IN ('missed', 'last_look_stop') AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
     n2 = db.execute("SELECT COUNT(*) FROM events WHERE kind='second_seen' AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
     return (f"\nMISSED (seen but not ordered): {n}" if n else "") + (f"\nSECOND TRADES seen (report only): {n2}" if n2 else "")
 def auto_cap():
@@ -388,6 +418,8 @@ def step(st):
         if now() - ts > a.max_tick_age: continue                          # old snapshot (start-up, or the logger was behind): never trade on it
         PRICES.refresh(asset)
         if not PRICES.fresh(asset): ALERT.send(f"{SHORT[asset]}: Binance candles are behind; skipping this minute", key=("candles", asset)); continue
+        if MOVES and PRICES.rv(asset, datetime.fromtimestamp(int(now()), NY).date()) is None:
+            ALERT.send(f"{SHORT[asset]}: the 30-day volatility cannot be worked out (a daily price is missing), so no touch trade can pass the distance rule", key=("rv", asset), every=6 * 3600)
         cur = books.execute("""SELECT b.family, b.event_date, b.direction, b.strike, b.resolve_ts, b.spot, b.best_bid, b.best_ask, b.bids_json, b.asks_json, m.yes_token, m.no_token, m.created_ts
                                FROM books b JOIN markets m ON m.family=b.family AND m.asset=b.asset AND m.event_date=b.event_date AND m.direction=b.direction AND m.strike=b.strike
                                WHERE b.asset=? AND b.ts=?""", (asset, ts))
@@ -429,6 +461,15 @@ def step(st):
                     ALERT.send(f"MISSED (not enough free cash): {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) wants ${it['cost']:.2f} at {it['best_px']:.3f} but the wallet has ${max(cash, 0):.2f} free. "
                                "Not ordered. It will be ordered if the cash arrives while the level still qualifies (claim winnings or deposit).")
                 continue
+            if mode == "live" and a.last_look:
+                ok, reason, det = last_look(it)
+                if not ok:
+                    engine.fill(it, 0.0); engine.seen.discard(it["key"]); log.info("last look stopped %s %s%g: %s %s", it["cell"], it["direction"], it["strike"], reason, det)
+                    if it["key"] not in LOOK_SAID:
+                        LOOK_SAID.add(it["key"]); event("last_look_stop", cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], why=reason, **det)
+                        ALERT.send(f"LAST LOOK stopped an order: {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) - {reason}. Not ordered now; the rule is run again on the next snapshot.")
+                    continue
+                log.info("last look ok %s %s%g: %s", it["cell"], it["direction"], it["strike"], det)
             place(mode, engine, it)
         if mode == "live":
             for x in engine.over: report_second(x)

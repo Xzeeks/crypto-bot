@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/crypto-bot
-ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/trader/live_trader.py --books /root/crypto-bot/data/books.sqlite --db /root/crypto-bot/data/trader.sqlite --bankroll 18 --compound --cap 6 --halt-loss 5 --auto-size --slots 4 --share 1.0 --cap-max 50
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/trader/live_trader.py --books /root/crypto-bot/data/books.sqlite --db /root/crypto-bot/data/trader.sqlite --bankroll 18 --compound --cap 6 --halt-loss 5 --auto-size --slots 4 --share 1.0 --cap-max 50 --last-look
 Restart=always
 RestartSec=15
 Environment=PYTHONUNBUFFERED=1
