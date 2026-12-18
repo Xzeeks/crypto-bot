@@ -194,7 +194,14 @@ def wallet_cash():
     try: t = datetime.fromisoformat(r[1].replace("Z", "+00:00")).timestamp(); bal = float(r[0])
     except Exception: return None
     if not (0 <= now() - t <= CASH_MAX_AGE): return None
-    recent = db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode='live' AND status IN ('working','filled') AND entry_ts >= ?", (t - 180,)).fetchone()[0]
+    # what this trader has ordered that the reading cannot yet show: orders still working, and fills the sidecar finished after the reading was taken (less 10 s of slack).
+    # (Until 2026-12-18 this went by the entry time with a 3-minute margin, which counted a fresh fill twice for a few minutes and made the next trade too small.)
+    recent = 0.0
+    for st_, want_, cost_, fin_, ets_ in db.execute("SELECT p.status, p.want_cost, p.cost, o.final_ts, p.entry_ts FROM positions p LEFT JOIN clob_orders o ON o.id = p.queue_id WHERE p.mode='live' AND p.status IN ('working','filled') AND p.outcome IS NULL AND p.entry_ts >= ?", (t - 600,)):
+        if st_ == "working": recent += want_ or 0.0; continue
+        try: ft = datetime.fromisoformat(fin_.replace("Z", "+00:00")).timestamp()
+        except Exception: ft = (ets_ or 0) + 120                       # no finish time recorded: assume it filled within two minutes of the snapshot
+        if ft > t - 10: recent += cost_ or 0.0
     return bal - (recent or 0.0)
 MISSED = set()
 def report_missed(engine, asset, rows, ts, why, size=None):
