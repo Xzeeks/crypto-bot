@@ -203,7 +203,15 @@ def wallet_cash():
         except Exception: ft = (ets_ or 0) + 120                       # no finish time recorded: assume it filled within two minutes of the snapshot
         if ft > t - 10: recent += cost_ or 0.0
     return bal - (recent or 0.0)
-MISSED = set()
+MISSED = set(); SECOND_SAID = set()
+def report_second(x, first=None):
+    """REPORT ONLY (2026-12-18): a second level of a rule, asset and day that passes the whole live rule after the first trade. Never ordered. One alert per rule, asset and day,
+    the same as section 15 of the shadow review, so that it can be judged in Lark before it is ever made real."""
+    if x["cap_key"] in SECOND_SAID: return
+    SECOND_SAID.add(x["cap_key"]); f = first or db.execute("SELECT direction, strike, avg_px FROM positions WHERE mode='live' AND code=? AND asset=? AND event_date=? AND cost>0 ORDER BY entry_ts LIMIT 1", (x["code"], x["asset"], x["event_date"])).fetchone()
+    event("second_seen", cell=x["cell"], event_date=x["event_date"], direction=x["direction"], strike=x["strike"], price=round(x["best_px"], 4), pct=round(x["pct"], 2), hours=round(x["hours"], 2), moves=None if x["moves"] is None else round(x["moves"], 2))
+    ALERT.send(f"SECOND TRADE, REPORT ONLY (not ordered): {x['cell']} {x['direction']}{x['strike']:g} ({x['event_date']}) - No at {x['best_px']:.3f}, {x['pct']:.1f}% away" + (f", {x['moves']:.2f} moves" if x["moves"] is not None else "") + f", {x['hours']:.1f}h left"
+               + (f". Today's first trade on this rule: {f[0]}{f[1]:g} at {f[2]:.3f}." if f else "."))
 def report_missed(engine, asset, rows, ts, why, size=None):
     """The trader may not order (no funds, no wallet reading, or halted) but keeps looking: say once per level what it would have bought.
     Nothing is ordered and nothing is used up: the level stays available, so it is ordered later if the block lifts while it still qualifies."""
@@ -215,10 +223,11 @@ def report_missed(engine, asset, rows, ts, why, size=None):
             MISSED.add(it["key"]); event("missed", why=why, cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], price=round(it["best_px"], 4), pct=round(it["pct"], 2), hours=round(it["hours"], 2), moves=None if it["moves"] is None else round(it["moves"], 2))
             ALERT.send(f"MISSED ({why}): {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) - No at {it['best_px']:.3f}, {it['pct']:.1f}% away" + (f", {it['moves']:.2f} moves" if it["moves"] is not None else "") + f", {it['hours']:.1f}h left. "
                        "Not ordered. It will be ordered if that changes while the level still qualifies.")
-    finally: engine.cap = keep
+    finally: engine.cap = keep; engine.over.clear()
 def missed_line(ed):
     n = db.execute("SELECT COUNT(*) FROM events WHERE kind='missed' AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
-    return f"\nMISSED (seen but not ordered): {n}" if n else ""
+    n2 = db.execute("SELECT COUNT(*) FROM events WHERE kind='second_seen' AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
+    return (f"\nMISSED (seen but not ordered): {n}" if n else "") + (f"\nSECOND TRADES seen (report only): {n2}" if n2 else "")
 def auto_cap():
     """-> (size of a trade, wallet, free cash) from the latest wallet reading, or None without a fresh reading."""
     free = wallet_cash()
@@ -257,6 +266,7 @@ def make_engine(mode):
     e = Engine(PRICES, a.cap, a.min_shares, FED, RULES, MOVES); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
     for code, asset, ed, d, k, st, cost, want in db.execute("SELECT code, asset, event_date, direction, strike, status, cost, want_cost FROM positions WHERE mode=? AND event_date>=?", (mode, since)):
         e.seen.add((code, asset, ed, d, float(k))); ck = (code, asset, ed); e.spent[ck] = e.spent.get(ck, 0.0) + (want if st == "working" else (cost or 0.0))
+    for code, asset, ed, t0 in db.execute("SELECT code, asset, event_date, MIN(entry_ts) FROM positions WHERE mode=? AND event_date>=? AND cost>0 GROUP BY 1, 2, 3", (mode, since)): e.first_ts[(code, asset, ed)] = int(t0)
     return e
 
 def sidecar_alive():
@@ -404,7 +414,10 @@ def step(st):
                 report_missed(engine, asset, rows, ts, "wallet too small"); continue
             if abs(ac[0] - st.get("cap_said", -1)) >= 0.05 * max(ac[0], 1): log.info("auto size: $%.2f a trade (wallet $%.2f, free cash $%.2f)", *ac); st["cap_said"] = ac[0]
             engine.cap = ac[0]
+        engine.over.clear()
         for it in engine.candidates(asset, rows, ts):
+            if auto and db.execute("SELECT 1 FROM positions WHERE mode='live' AND code=? AND asset=? AND event_date=? AND cost>0 LIMIT 1", (it["code"], it["asset"], it["event_date"])).fetchone():
+                engine.fill(it, 0.0); report_second(it); continue       # the size moved up after this rule's trade of the day: still one trade per rule, asset and day
             avail = float("inf") if auto else bankroll_now(mode) - open_cost(mode)      # with automatic size the wallet itself is the limit (the cash check below)
             if it["cost"] > avail + 1e-6:
                 engine.fill(it, 0.0); ALERT.send(f"skipped {it['cell']} {it['direction']}{it['strike']:g}: ${it['cost']:.2f} wanted but only ${avail:.2f} of the bankroll is free", key=("bankroll", it["cell"])); continue
@@ -417,6 +430,9 @@ def step(st):
                                "Not ordered. It will be ordered if the cash arrives while the level still qualifies (claim winnings or deposit).")
                 continue
             place(mode, engine, it)
+        if mode == "live":
+            for x in engine.over: report_second(x)
+        engine.over.clear()
     for asset in ASSETS:
         if not PRICES.k[asset]: PRICES.refresh(asset)
     settle()

@@ -110,6 +110,8 @@ class Engine:
         self.no_sell_up_days = set(no_sell_up_days)   # event-days on which sell upside takes no trade (Fed decision days)
         self.min_moves = None if min_moves is None else float(min_moves)   # touch rules only: a level must be at least this many typical moves away (None = no such rule)
         self.seen = set()          # (code, asset, event_date, direction, strike)
+        self.over = []             # report only: levels that passed everything after the cell's cap for the day was used (a 'second trade'); the caller reads and clears it
+        self.first_ts = {}         # cap_key -> snapshot time of the cell's first intent of the day
         self.spent = {}            # (code, asset, event_date) -> $ used of the cap
 
     def candidates(self, asset, rows, ts):
@@ -150,7 +152,14 @@ class Engine:
                 self.seen.add(key)                                   # one look per level per day, as in the shadow review
                 ck = (c["code"], asset, r["event_date"])
                 cost, shares, worst = walk(r["bids_json"], r["asks_json"], c["side"], c["limit"], self.cap - self.spent.get(ck, 0.0))
-                if cost <= 0 or shares < self.min_shares: continue
+                if cost <= 0 or shares < self.min_shares:
+                    if c["fam"] == "hit" and self.spent.get(ck, 0.0) > 0 and int(ts) > self.first_ts.get(ck, 0):       # cap used by an earlier snapshot's trade: note it, never order it
+                        c2, s2, w2 = walk(r["bids_json"], r["asks_json"], c["side"], c["limit"], self.cap)
+                        if c2 > 0 and s2 >= self.min_shares:
+                            self.over.append(dict(key=key, cap_key=ck, code=c["code"], asset=asset, cell=f"{SHORT[asset]} {c['code']}", event_date=r["event_date"], direction=r["direction"], strike=float(r["strike"]),
+                                                  ts=int(ts), pct=pct, hours=hours, best_px=px, vwap=c2 / s2, cost=c2, moves=mv))
+                    continue
+                self.first_ts.setdefault(ck, int(ts))
                 out.append(dict(key=key, cap_key=ck, code=c["code"], asset=asset, cell=f"{SHORT[asset]} {c['code']}", side=c["side"], event_date=r["event_date"],
                                 direction=r["direction"], strike=float(r["strike"]), ts=int(ts), pct=pct, hours=hours, best_px=px, limit_px=round(worst, 4),
                                 cost=cost, shares=shares, vwap=cost / shares, r24=r24, above=above, spot=r["spot"], moves=mv,
