@@ -192,24 +192,37 @@ def kv_get(k, default=None):
 def kv_set(k, v): db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 def realised(mode): return db.execute("SELECT COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome IS NOT NULL", (mode,)).fetchone()[0]
 def bankroll_now(mode): r = realised(mode); return a.bankroll + (r if a.compound else min(0.0, r))
-CASH_MAX_AGE = 300; CASH_SAID = {}
-def wallet_cash():
-    """Free cash in the wallet as the order sidecar last read it (table clob_wallet_cash, refreshed every minute), less what this trader has ordered
-    since about that reading. None when there is no reading or it is over 5 minutes old: then the guard is off and orders go out as before."""
+CASH_MAX_AGE = 300; CASH_SAID = {}; WALLET_SEEN = {}; SETTLE_S = 15
+def wallet_state():
+    """-> dict(free=, wallet=) from the order sidecar's latest reading of the wallet's cash (table clob_wallet_cash, refreshed every minute), or None when there
+    is no reading or it is over 5 minutes old. wallet = free cash + what this trader's own open trades cost; it is what the automatic size is taken from.
+    A reading taken around one of this trader's own fills is ambiguous: it may or may not show that fill yet. Guessing wrong either way mis-sizes the next
+    trade (on 2026-12-17 a fill was taken off twice and the third trade came out a quarter too small). So a reading is only trusted when it was taken at
+    least SETTLE_S seconds after this trader's latest fill and no order is working; the wallet figure from the last trusted reading is then carried through
+    the ambiguous minute, because the trader's own fills do not change the wallet (cash becomes a position at cost). Free cash in that minute is the carried
+    wallet less everything open. Outside changes (a deposit, a manual trade) are picked up at the next trusted reading, at most about a minute later."""
     try: r = db.execute("SELECT balance_usd, ts FROM clob_wallet_cash WHERE id=1").fetchone()
     except sqlite3.Error: return None
     try: t = datetime.fromisoformat(r[1].replace("Z", "+00:00")).timestamp(); bal = float(r[0])
     except Exception: return None
     if not (0 <= now() - t <= CASH_MAX_AGE): return None
-    # what this trader has ordered that the reading cannot yet show: orders still working, and fills the sidecar finished after the reading was taken (less 10 s of slack).
-    # (Until 2026-12-18 this went by the entry time with a 3-minute margin, which counted a fresh fill twice for a few minutes and made the next trade too small.)
-    recent = 0.0
-    for st_, want_, cost_, fin_, ets_ in db.execute("SELECT p.status, p.want_cost, p.cost, o.final_ts, p.entry_ts FROM positions p LEFT JOIN clob_orders o ON o.id = p.queue_id WHERE p.mode='live' AND p.status IN ('working','filled') AND p.outcome IS NULL AND p.entry_ts >= ?", (t - 600,)):
-        if st_ == "working": recent += want_ or 0.0; continue
+    working = 0.0; last_fill = None
+    for st_, want_, fin_, ets_ in db.execute("SELECT p.status, p.want_cost, o.final_ts, p.entry_ts FROM positions p LEFT JOIN clob_orders o ON o.id = p.queue_id WHERE p.mode='live' AND p.status IN ('working','filled') AND p.outcome IS NULL AND p.entry_ts >= ?", (t - 900,)):
+        if st_ == "working": working += want_ or 0.0; continue
         try: ft = datetime.fromisoformat(fin_.replace("Z", "+00:00")).timestamp()
         except Exception: ft = (ets_ or 0) + 120                       # no finish time recorded: assume it filled within two minutes of the snapshot
-        if ft > t - 10: recent += cost_ or 0.0
-    return bal - (recent or 0.0)
+        last_fill = ft if last_fill is None else max(last_fill, ft)
+    open_ = open_cost("live")
+    if working == 0 and (last_fill is None or t >= last_fill + SETTLE_S):
+        WALLET_SEEN.update(wallet=bal + open_, at=t); return dict(free=bal, wallet=bal + open_, trusted=True)
+    if WALLET_SEEN and now() - WALLET_SEEN["at"] <= 1800:
+        return dict(free=WALLET_SEEN["wallet"] - open_, wallet=WALLET_SEEN["wallet"], trusted=False)
+    # ambiguous and nothing to carry (the trader has just restarted): be cautious - take the recent fills off as if the reading did not show them
+    recent = working + sum(c_ or 0.0 for c_, in db.execute("SELECT p.cost FROM positions p LEFT JOIN clob_orders o ON o.id = p.queue_id WHERE p.mode='live' AND p.status='filled' AND p.outcome IS NULL AND p.entry_ts >= ?", (t - 900,)))
+    return dict(free=bal - recent, wallet=max(0.0, bal - recent) + open_, trusted=False)
+def wallet_cash():
+    """Free cash for the cash check, or None without a fresh reading (then that check is off)."""
+    w = wallet_state(); return None if w is None else w["free"]
 MISSED = set(); SECOND_SAID = set(); LOOK_SAID = set()
 TICKER = "https://data-api.binance.vision/api/v3/ticker/price"; CLOB_BOOK = "https://clob.polymarket.com/book"
 def live_spot(asset): return float(requests.get(TICKER, params={"symbol": SYMBOL[asset]}, timeout=5).json()["price"])
@@ -260,10 +273,9 @@ def missed_line(ed):
     return (f"\nMISSED (seen but not ordered): {n}" if n else "") + (f"\nSECOND TRADES seen (report only): {n2}" if n2 else "")
 def auto_cap():
     """-> (size of a trade, wallet, free cash) from the latest wallet reading, or None without a fresh reading."""
-    free = wallet_cash()
-    if free is None: return None
-    wallet = max(0.0, free) + open_cost("live")
-    return math.floor(min(a.cap_max, a.share * wallet / a.slots) * 100 + 1e-9) / 100, wallet, free
+    w = wallet_state()
+    if w is None: return None
+    return math.floor(min(a.cap_max, a.share * w["wallet"] / a.slots) * 100 + 1e-9) / 100, w["wallet"], w["free"]
 def losses_since_resume(mode):
     return db.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome=0 AND cost>0 AND settled_ts > ?", (mode, float(kv_get("halt_reset", 0) or 0))).fetchone()
 def open_cost(mode): return db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode=? AND outcome IS NULL AND status IN ('working','filled','dry')", (mode,)).fetchone()[0]
