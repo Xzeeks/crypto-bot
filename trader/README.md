@@ -5,6 +5,10 @@
 > (so the wallet must hold $20 or more). It is recalculated every minute. The trader stops after ANY losing trade; resume with
 > `ssh nba-droplet "touch /root/crypto-bot/RESUME_CRYPTO"`. `--bankroll`, `--compound` and `--halt-loss` are ignored in this mode; dry mode still uses `--cap`.
 >
+> **Second trades (21 Dec 2026):** the service also runs `--second-trades`: after the day's trade on a rule and asset, one more level of that rule and asset
+> may be ordered (the first other level to pass the whole live rule on a later snapshot; nearer or further than the first). Same size, paid from free cash,
+> so it can leave a later first trade unfunded (reported as MISSED). `--last-look` (18 Dec) re-checks price and book before every order.
+>
 > Earlier: **$13 starter book (13 Dec 2026).** `deploy/crypto-trader.service` runs `--bankroll 13 --cap 6 --halt-loss 5`:
 > two trades of about $6 at a time (the first two v1 signals; later ones are skipped with an alert), and no new trades once the
 > live book is down $5 or more overall. The $500 / $50 / -$150 figures below describe the design size; to return to it, change

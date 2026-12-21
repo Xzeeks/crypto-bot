@@ -153,11 +153,12 @@ class Engine:
                 ck = (c["code"], asset, r["event_date"])
                 cost, shares, worst = walk(r["bids_json"], r["asks_json"], c["side"], c["limit"], self.cap - self.spent.get(ck, 0.0))
                 if cost <= 0 or shares < self.min_shares:
-                    if c["fam"] == "hit" and self.spent.get(ck, 0.0) > 0 and int(ts) > self.first_ts.get(ck, 0):       # cap used by an earlier snapshot's trade: note it, never order it
+                    if c["fam"] == "hit" and self.spent.get(ck, 0.0) > 0 and int(ts) > self.first_ts.get(ck, 0):       # cap used by an earlier snapshot's trade: a 'second trade', handed to the caller apart from the ordinary intents
                         c2, s2, w2 = walk(r["bids_json"], r["asks_json"], c["side"], c["limit"], self.cap)
                         if c2 > 0 and s2 >= self.min_shares:
-                            self.over.append(dict(key=key, cap_key=ck, code=c["code"], asset=asset, cell=f"{SHORT[asset]} {c['code']}", event_date=r["event_date"], direction=r["direction"], strike=float(r["strike"]),
-                                                  ts=int(ts), pct=pct, hours=hours, best_px=px, vwap=c2 / s2, cost=c2, moves=mv))
+                            self.over.append(dict(key=key, cap_key=ck, code=c["code"], asset=asset, cell=f"{SHORT[asset]} {c['code']}", side=c["side"], event_date=r["event_date"], direction=r["direction"], strike=float(r["strike"]),
+                                                  ts=int(ts), pct=pct, hours=hours, best_px=px, limit_px=round(w2, 4), cost=c2, shares=s2, vwap=c2 / s2, r24=r24, above=above, spot=r["spot"], moves=mv, second=True,
+                                                  token=r.get("yes_token") if c["side"] == "yes" else r.get("no_token"), resolve_ts=r["resolve_ts"], window_start=r["window_start"]))       # a full intent: the caller may order it (live_trader --second-trades) or only report it
                     continue
                 self.first_ts.setdefault(ck, int(ts))
                 out.append(dict(key=key, cap_key=ck, code=c["code"], asset=asset, cell=f"{SHORT[asset]} {c['code']}", side=c["side"], event_date=r["event_date"],

@@ -15,12 +15,12 @@ pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40); p
 ap = argparse.ArgumentParser(); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--since", default="2026-12-13"); a = ap.parse_args(); P = lambda n: os.path.join(a.data_dir, n)
 if not (os.path.exists(P("trader.sqlite")) and os.path.exists(P("c11_trades.pkl"))): print("needs research/data/trader.sqlite and c11_trades.pkl"); raise SystemExit(0)
 c = sqlite3.connect(f"file:{P('trader.sqlite')}?mode=ro", uri=True); SH = {"bitcoin": "BTC", "ethereum": "ETH"}
-L = pd.read_sql("SELECT code, asset, event_date AS event, direction, strike, cost, shares, avg_px, outcome, pnl, COALESCE(note, '') AS note FROM positions WHERE mode='live'", c)
+L = pd.read_sql("SELECT code, asset, event_date AS event, direction, strike, cost, shares, avg_px, outcome, pnl, COALESCE(note, '') AS note FROM positions WHERE mode='live' ORDER BY entry_ts, id", c)
 L["cell"] = L.asset.map(SH) + " " + L.code; L["market"] = [f"{d}{k:g}" for d, k in zip(L.direction, L.strike)]
 T = pd.read_pickle(P("c11_trades.pkl")); ALLS = T[T.strategy == "v1m"].copy(); S = ALLS[ALLS.code.isin(["sellUp", "sellDn"]) & (ALLS.event >= a.since)].sort_values("entry").groupby(["cell", "event"], as_index=False).first(); S["ret"] = S.pnl / S.usd
 ev = pd.read_sql("SELECT ts, kind, detail FROM events WHERE kind IN ('missed', 'second_seen', 'last_look_stop')", c); E = pd.DataFrame([dict(ts=t, kind=k, **json.loads(d)) for t, k, d in zip(ev.ts, ev.kind, ev.detail)]) if len(ev) else pd.DataFrame(columns=["ts", "kind", "cell", "event_date", "direction", "strike", "why", "price", "moves", "hours"])
 why_ev = {(r.cell, r.event_date): ("last look: " if r.kind == "last_look_stop" else "") + str(r.why) for r in E[E.kind.isin(["missed", "last_look_stop"])].itertuples()} if len(E) else {}
-live = L[L.cost > 0]; rej = L[L.cost == 0].groupby(["cell", "event"]).note.first().to_dict()
+allv = L[L.cost > 0].copy(); allv["nth"] = allv.groupby(["cell", "event"]).cumcount() + 1; live = allv[allv.nth == 1]; seconds = allv[allv.nth > 1]; rej = L[L.cost == 0].groupby(["cell", "event"]).note.first().to_dict()
 m = S.merge(live[["cell", "event", "market", "cost", "avg_px", "pnl"]].rename(columns={"market": "live_market", "cost": "live_cost", "avg_px": "live_px", "pnl": "live_pnl"}), on=["cell", "event"], how="left")
 def why(r):
     if pd.notna(r.live_cost): return "TRADED" + ("" if r.live_market == r.market else " (another level)")
@@ -43,6 +43,13 @@ else:
     if len(ms): print(ms.groupby("status").agg(trades=("win", "size"), won=("win", lambda s: int((s == 1).sum())), lost=("win", lambda s: int((s == 0).sum()))).to_string()); print(f"what the settled misses would have made at the size live was trading that day (or its average size): about ${est:+.2f}")
     extra = live.merge(S[["cell", "event"]], on=["cell", "event"], how="left", indicator=True); extra = extra[extra._merge == "left_only"]
     if len(extra): print("\nlive trades with no shadow trade on that rule, asset and day (check these):"); print(extra[["event", "cell", "market", "cost", "avg_px", "pnl"]].to_string(index=False))
+print("\n=== 2b. live SECOND trades (a second level on a rule, asset and day; live since 2026-12-21) ===")
+if seconds.empty: print("none yet")
+else:
+    first_mkt = live.set_index(["cell", "event"]).market.to_dict(); x = seconds.assign(first=[first_mkt.get((r.cell, r.event)) for r in seconds.itertuples()], result=seconds.outcome.map({1: "won", 0: "LOST"}).fillna("open"))
+    x["kind"] = ["nearer than the first" if ((float(m[1:]) < float(str(f)[1:])) == (m[0] == "↑")) else "further than the first" for m, f in zip(x.market, x["first"])]
+    print(x[["event", "cell", "first", "market", "kind", "cost", "avg_px", "result", "pnl"]].round(4).to_string(index=False)); print(f"second trades: {len(x)}; lost {int((x.outcome == 0).sum())}; net ${x.pnl.sum():+.2f} on ${x.cost.sum():.2f}")
+    print(x.groupby("kind").agg(trades=("cost", "size"), lost=("outcome", lambda s_: int((s_ == 0).sum())), net=("pnl", "sum")).round(2).to_string())
 print("\n=== 3. what the trader reported in Lark ===")
 if E.empty: print("no MISSED or SECOND TRADE events logged yet")
 else:

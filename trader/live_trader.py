@@ -32,6 +32,10 @@ Automatic size (--auto-size, 2026-12-17; LIVE mode only, dry mode keeps --cap):
   results. Winnings count only once they are claimed. Under --cap-min a trade, or with no wallet reading under 5 minutes old, nothing is ordered.
   --bankroll, --compound and --halt-loss are not used: the trader stops after ANY losing trade and stays stopped until the file --resume-file
   is created (touch it; the trader removes it and says so).
+Second trades (--second-trades, 2026-12-21; LIVE mode with --auto-size): after the day's trade on a rule and asset, ONE more level of that rule and asset may be
+  ordered that day: the first other level to pass the whole live rule on a later snapshot (section 15 of the shadow review; it can be nearer or further than
+  the first). Same size as any trade (the wallet / --slots), paid from whatever cash is free, with the same cash check and last look. So it can use cash a later
+  first trade would have had; that first trade is then reported as MISSED. Without the flag these levels are reported in Lark and never ordered.
 Last look (--last-look, 2026-12-18; LIVE mode only): a snapshot is 10-15 seconds old by the time its order is queued, and a touch is only seen once
   its one-minute candle has finished. So just before an order is queued the trader reads (1) Binance's price now: the level must still be inside the
   rule's nearer distance limit and still at least the required typical moves away for the time now left, each with --last-look-slack (0.25) of tolerance for ordinary jitter; (2) Polymarket's book for the token now: it
@@ -58,6 +62,7 @@ ap.add_argument("--assets", default="ethereum,bitcoin"); ap.add_argument("--cap"
 ap.add_argument("--halt-loss", type=float, default=150); ap.add_argument("--min-shares", type=float, default=5); ap.add_argument("--fee-rate", type=float, default=0.01, help="dry mode only; live fees come from the fills")
 ap.add_argument("--auto-size", action="store_true", help="LIVE only: size each trade from the wallet (see the docstring)"); ap.add_argument("--slots", type=int, default=4); ap.add_argument("--share", type=float, default=1.0)
 ap.add_argument("--cap-max", type=float, default=50); ap.add_argument("--cap-min", type=float, default=5); ap.add_argument("--resume-file", default="/root/crypto-bot/RESUME_CRYPTO")
+ap.add_argument("--second-trades", action="store_true", help="LIVE with --auto-size only: order second trades (see the docstring); without it they are only reported")
 ap.add_argument("--last-look", action="store_true", help="LIVE only: re-check the price and the book just before each order (see the docstring)"); ap.add_argument("--last-look-drop", type=float, default=0.03); ap.add_argument("--last-look-slack", type=float, default=0.25, help="how far inside the rule's limits (in % of price, and in typical moves) the fresh price may be before the order is held")
 ap.add_argument("--fill-wait", type=float, default=8, help="seconds to leave a live order on the book before cancelling the rest")
 ap.add_argument("--max-tick-age", type=float, default=90, help="ignore a logger snapshot older than this many seconds")
@@ -193,6 +198,8 @@ def kv_set(k, v): db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDA
 def realised(mode): return db.execute("SELECT COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome IS NOT NULL", (mode,)).fetchone()[0]
 def bankroll_now(mode): r = realised(mode); return a.bankroll + (r if a.compound else min(0.0, r))
 CASH_MAX_AGE = 300; CASH_SAID = {}; WALLET_SEEN = {}; SETTLE_S = 15
+CASH_MARGIN = 1.002      # an order needs its cost plus this margin in free cash (the taker fee is about 0.03% of the cost). It was 1% until 2026-12-21, which
+                         # together with a size of exactly wallet / slots meant the LAST slot could never be filled at full size. The size now leaves 0.5% spare.
 def wallet_state():
     """-> dict(free=, wallet=) from the order sidecar's latest reading of the wallet's cash (table clob_wallet_cash, refreshed every minute), or None when there
     is no reading or it is over 5 minutes old. wallet = free cash + what this trader's own open trades cost; it is what the automatic size is taken from.
@@ -275,7 +282,7 @@ def auto_cap():
     """-> (size of a trade, wallet, free cash) from the latest wallet reading, or None without a fresh reading."""
     w = wallet_state()
     if w is None: return None
-    return math.floor(min(a.cap_max, a.share * w["wallet"] / a.slots) * 100 + 1e-9) / 100, w["wallet"], w["free"]
+    return math.floor(min(a.cap_max, 0.995 * a.share * w["wallet"] / a.slots) * 100 + 1e-9) / 100, w["wallet"], w["free"]
 def losses_since_resume(mode):
     return db.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM positions WHERE mode=? AND outcome=0 AND cost>0 AND settled_ts > ?", (mode, float(kv_get("halt_reset", 0) or 0))).fetchone()
 def open_cost(mode): return db.execute("SELECT COALESCE(SUM(CASE WHEN status='working' THEN want_cost ELSE cost END),0) FROM positions WHERE mode=? AND outcome IS NULL AND status IN ('working','filled','dry')", (mode,)).fetchone()[0]
@@ -340,13 +347,13 @@ def finalise(pid, row, engine=None, intent=None):
     db.execute("UPDATE positions SET status=?, cost=?, shares=?, avg_px=?, fee=?, note=? WHERE id=?", ("filled" if filled > 0 else "none", cost, filled, avg, fees, (err or status)[:300], pid))
     if engine is not None and intent is not None: engine.fill(intent, cost)
     p = db.execute("SELECT code, asset, direction, strike, event_date, want_cost FROM positions WHERE id=?", (pid,)).fetchone()
-    name = f"{SHORT[p[1]]} {p[0]} {p[2]}{p[3]:g} ({p[4]})"
+    name = f"{SHORT[p[1]]} {p[0]} {p[2]}{p[3]:g} ({p[4]})" + (" [second trade]" if db.execute("SELECT COUNT(*) FROM positions WHERE mode='live' AND code=? AND asset=? AND event_date=? AND cost>0 AND id<?", (p[0], p[1], p[4], pid)).fetchone()[0] else "")
     if filled > 0: ALERT.send(f"LIVE order filled: {name}: ${cost:,.2f} at {avg:.4f} (wanted ${p[5]:,.2f}); fee ${fees:.3f}")
     else: ALERT.send(f"LIVE order not filled: {name}: {status}{(' - ' + err) if err else ''}")
     event("fill", pid=pid, status=status, filled=filled, avg=avg, fees=fees, err=err)
 
 def place(mode, engine, it):
-    name = f"{it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']})"
+    name = f"{it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']})" + (" [second trade]" if it.get("second") else "")
     base = (mode, it["code"], it["asset"], it["event_date"], it["direction"], it["strike"], it["side"], it["token"], it["ts"], it["spot"], it["r24"], it["pct"], it["hours"],
             it["cost"], it["shares"], it["limit_px"], it["window_start"], it["resolve_ts"])
     cols = "mode, code, asset, event_date, direction, strike, side, token, entry_ts, spot, r24, pct, hours, want_cost, want_shares, limit_px, window_start, resolve_ts"
@@ -370,6 +377,31 @@ def place(mode, engine, it):
     if row is None:
         ALERT.send(f"LIVE order still open after cancel request: {name}, queue row {qid}. It will be checked again every minute."); return
     finalise(pid, row, engine, it)
+
+def try_order(mode, engine, it):
+    """The last steps before an order, the same for a first and a second trade: enough free cash, the last look, then place it. When a step stops it, nothing is
+    ordered, the level's look is given back (it is tried again on the next snapshot while it still qualifies) and it is reported once per level."""
+    tag = " [second trade]" if it.get("second") else ""
+    cash = wallet_cash() if mode == "live" else None
+    if cash is not None and it["cost"] * CASH_MARGIN > cash + 1e-6:      # the wallet is shared (manual trades, other bots): do not send an order it cannot pay for
+        engine.fill(it, 0.0); engine.seen.discard(it["key"])
+        if it["key"] not in MISSED:
+            MISSED.add(it["key"]); event("missed", why="not enough free cash" + tag, cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], price=round(it["best_px"], 4), pct=round(it["pct"], 2), hours=round(it["hours"], 2), moves=None if it["moves"] is None else round(it["moves"], 2))
+            ALERT.send(f"MISSED (not enough free cash){tag}: {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) wants ${it['cost']:.2f} at {it['best_px']:.3f} but the wallet has ${max(cash, 0):.2f} free. "
+                       "Not ordered. It will be ordered if the cash arrives while the level still qualifies (claim winnings or deposit).")
+        return False
+    if mode == "live" and a.last_look:
+        ok, reason, det = last_look(it)
+        if not ok:
+            engine.fill(it, 0.0); engine.seen.discard(it["key"]); log.info("last look stopped %s %s%g%s: %s %s", it["cell"], it["direction"], it["strike"], tag, reason, det)
+            if it["key"] not in LOOK_SAID:
+                LOOK_SAID.add(it["key"]); event("last_look_stop", cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], why=reason + tag, **det)
+                ALERT.send(f"LAST LOOK stopped an order{tag}: {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) - {reason}. Not ordered now; the rule is run again on the next snapshot.")
+            return False
+        log.info("last look ok %s %s%g%s: %s", it["cell"], it["direction"], it["strike"], tag, det)
+    place(mode, engine, it); return True
+def filled_today(it):
+    return db.execute("SELECT COUNT(*) FROM positions WHERE mode='live' AND code=? AND asset=? AND event_date=? AND (cost>0 OR status='working')", (it["code"], it["asset"], it["event_date"])).fetchone()[0]
 
 def sweep_working(engine):
     """Orders that were not finished when place() returned: ask again for the cancel, and book them once the sidecar reports the end."""
@@ -458,6 +490,8 @@ def step(st):
                 report_missed(engine, asset, rows, ts, f"wallet too small: ${ac[1]:,.2f}"); continue
             if abs(ac[0] - st.get("cap_said", -1)) >= 0.05 * max(ac[0], 1): log.info("auto size: $%.2f a trade (wallet $%.2f, free cash $%.2f)", *ac); st["cap_said"] = ac[0]
             engine.cap = ac[0]
+            for code_, ed_ in db.execute("SELECT DISTINCT code, event_date FROM positions WHERE mode='live' AND asset=? AND cost>0 AND outcome IS NULL", (asset,)):
+                engine.spent[(code_, asset, ed_)] = max(engine.spent.get((code_, asset, ed_), 0.0), engine.cap)
         engine.over.clear()
         for it in engine.candidates(asset, rows, ts):
             if auto and db.execute("SELECT 1 FROM positions WHERE mode='live' AND code=? AND asset=? AND event_date=? AND cost>0 LIMIT 1", (it["code"], it["asset"], it["event_date"])).fetchone():
@@ -465,26 +499,14 @@ def step(st):
             avail = float("inf") if auto else bankroll_now(mode) - open_cost(mode)      # with automatic size the wallet itself is the limit (the cash check below)
             if it["cost"] > avail + 1e-6:
                 engine.fill(it, 0.0); ALERT.send(f"skipped {it['cell']} {it['direction']}{it['strike']:g}: ${it['cost']:.2f} wanted but only ${avail:.2f} of the bankroll is free", key=("bankroll", it["cell"])); continue
-            cash = wallet_cash() if mode == "live" else None
-            if cash is not None and it["cost"] * 1.01 > cash + 1e-6:      # the wallet is shared (manual trades, other bots): do not send an order it cannot pay for
-                engine.fill(it, 0.0); engine.seen.discard(it["key"])      # not counted as this level's look: it is tried again each minute while it still qualifies
-                if it["key"] not in MISSED:                              # once per level (2026-12-18; it was once per 6 hours)
-                    MISSED.add(it["key"]); event("missed", why="not enough free cash", cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], price=round(it["best_px"], 4), pct=round(it["pct"], 2), hours=round(it["hours"], 2), moves=None if it["moves"] is None else round(it["moves"], 2))
-                    ALERT.send(f"MISSED (not enough free cash): {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) wants ${it['cost']:.2f} at {it['best_px']:.3f} but the wallet has ${max(cash, 0):.2f} free. "
-                               "Not ordered. It will be ordered if the cash arrives while the level still qualifies (claim winnings or deposit).")
-                continue
-            if mode == "live" and a.last_look:
-                ok, reason, det = last_look(it)
-                if not ok:
-                    engine.fill(it, 0.0); engine.seen.discard(it["key"]); log.info("last look stopped %s %s%g: %s %s", it["cell"], it["direction"], it["strike"], reason, det)
-                    if it["key"] not in LOOK_SAID:
-                        LOOK_SAID.add(it["key"]); event("last_look_stop", cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], why=reason, **det)
-                        ALERT.send(f"LAST LOOK stopped an order: {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) - {reason}. Not ordered now; the rule is run again on the next snapshot.")
-                    continue
-                log.info("last look ok %s %s%g: %s", it["cell"], it["direction"], it["strike"], det)
-            place(mode, engine, it)
+            try_order(mode, engine, it)
         if mode == "live":
-            for x in engine.over: report_second(x)
+            for x in list(engine.over):
+                if not (auto and a.second_trades): report_second(x); continue
+                if filled_today(x) != 1: continue                       # one second trade per rule, asset and day, and only after a real first trade
+                engine.spent[x["cap_key"]] = engine.spent.get(x["cap_key"], 0.0) + x["cost"]      # provisional, as candidates() does for a first trade; fill() corrects it
+                if x["key"] not in SECOND_SAID: SECOND_SAID.add(x["key"]); event("second_seen", cell=x["cell"], event_date=x["event_date"], direction=x["direction"], strike=x["strike"], price=round(x["best_px"], 4), pct=round(x["pct"], 2), hours=round(x["hours"], 2), moves=None if x["moves"] is None else round(x["moves"], 2), live=True)
+                try_order(mode, engine, x)
         engine.over.clear()
     for asset in ASSETS:
         if not PRICES.k[asset]: PRICES.refresh(asset)
@@ -505,7 +527,7 @@ def start():
     st = dict(mode=mode, engine=make_engine(mode), last_tick={s: 0 for s in ASSETS}, books=sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30))
     today = datetime.fromtimestamp(now(), NY).date().isoformat(); nxt = min((d for d in FED if d >= today), default=None)
     ac = auto_cap() if a.auto_size else None
-    sizing = (f"AUTOMATIC SIZE in live mode: {a.share:.0%} of the wallet / {a.slots} a trade, at most ${a.cap_max:g}" + (f" (now ${ac[0]:.2f} a trade on a wallet of ${ac[1]:,.2f})" if ac else " (no wallet reading yet)") + f"; stops after any losing trade; dry mode ${a.cap:g} a trade"
+    sizing = (f"AUTOMATIC SIZE in live mode: {a.share:.0%} of the wallet / {a.slots} a trade, at most ${a.cap_max:g}" + ("; SECOND TRADES are ordered (one per rule, asset and day, from free cash)" if a.second_trades else "") + (f" (now ${ac[0]:.2f} a trade on a wallet of ${ac[1]:,.2f})" if ac else " (no wallet reading yet)") + f"; stops after any losing trade; dry mode ${a.cap:g} a trade"
               if a.auto_size else f"cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}{' + realised profit (now $%.2f)' % bankroll_now(mode) if a.compound else ''}, halt at -${a.halt_loss:g}")
     ALERT.send(f"started in {mode.upper()} mode: v1, {sizing}; "
                f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}); rules on: {', '.join(sorted(RULES))}" + (f"; OFF: {', '.join(OFF)}" if OFF else "") + (f"; touch levels at least {MOVES:g} typical moves away" if MOVES else "") + f".\n{summary('live')}\n{summary('dry')}")
