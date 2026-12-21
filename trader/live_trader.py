@@ -454,7 +454,7 @@ def step(st):
                 ALERT.send("no wallet reading under 5 minutes old: no live orders are being placed (the order sidecar publishes it every minute)", key="no_wallet", every=6 * 3600)
                 report_missed(engine, asset, rows, ts, "no wallet reading"); continue
             if ac[0] < a.cap_min:
-                ALERT.send(f"the wallet is too small to trade: ${ac[1]:,.2f} gives ${ac[0]:.2f} a trade, under the ${a.cap_min:g} minimum. Nothing is ordered until it grows, but the trader keeps looking and reports what it would have bought.", key="small_wallet", every=24 * 3600)      # once a day: each missed trade is reported as it happens
+                # no standing notice (removed 2026-12-21 at Zack's request: it said nothing new); each trade that comes up is reported as MISSED
                 report_missed(engine, asset, rows, ts, f"wallet too small: ${ac[1]:,.2f}"); continue
             if abs(ac[0] - st.get("cap_said", -1)) >= 0.05 * max(ac[0], 1): log.info("auto size: $%.2f a trade (wallet $%.2f, free cash $%.2f)", *ac); st["cap_said"] = ac[0]
             engine.cap = ac[0]
