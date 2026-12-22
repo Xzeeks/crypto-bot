@@ -22,7 +22,7 @@ pd.set_option("display.width", 220); pd.set_option("display.max_columns", 40); p
 ap = argparse.ArgumentParser(); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--limit", type=int, default=0, help="pull at most this many markets (0 = all)")
 ap.add_argument("--max-age-days", type=float, default=100, help="only markets that ended within this many days (0 = all; older ones have 3-hour points only)")
 ap.add_argument("--report-only", action="store_true"); ap.add_argument("--pause", type=float, default=0.1); ap.add_argument("--books", default=None, help="logger database for the comparison (default <data-dir>/books.sqlite)")
-a = ap.parse_args(); P = lambda n: os.path.join(a.data_dir, n); API = "https://data-api.polymarket.com/v2/prices-history"; S = requests.Session(); PRE = {"ethereum": "eth", "bitcoin": "btc"}
+a = ap.parse_args(); P = lambda n: os.path.join(a.data_dir, n); API = "https://data-api.polymarket.com/v2/prices-history"; S = requests.Session(); PRE = {"ethereum": "eth", "bitcoin": "btc", "solana": "sol", "xrp": "xrp"}
 def get(params, tries=6):
     """-> the parsed reply, or {"error": text}. Waits as told on 429/503."""
     for i in range(tries):

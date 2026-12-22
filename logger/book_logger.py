@@ -36,7 +36,7 @@ import requests
 GAMMA = "https://gamma-api.polymarket.com"; CLOB = "https://clob.polymarket.com"
 BINANCE = "https://data-api.binance.vision/api/v3/ticker/price"
 NY = ZoneInfo("America/New_York")
-SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT"}
+SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT", "solana": "SOLUSDT", "xrp": "XRPUSDT"}
 NUM_RE = re.compile(r"([\d,]+(?:\.\d+)?)")
 FAMILIES = {
     "above": dict(slug="{asset}-above-on-{month}-{day}-{year}", resolve=lambda d: int(datetime(d.year, d.month, d.day, 12, 0, tzinfo=NY).timestamp())),
@@ -113,9 +113,10 @@ def init(db):
     return con
 
 
-def refresh_markets(con, asset, now):
+def refresh_markets(con, asset, now, families=tuple(FAMILIES)):
     today = datetime.fromtimestamp(now, NY).date()
     for family, spec in FAMILIES.items():
+        if family not in families: continue
         for d in (today, today + timedelta(days=1)):
             rts = spec["resolve"](d)
             if rts < now: continue
@@ -209,10 +210,12 @@ def main():
     ap.add_argument("--assets", default="ethereum,bitcoin")
     ap.add_argument("--interval", type=int, default=120)
     ap.add_argument("--levels", type=int, default=25, help="book levels stored per side")
+    ap.add_argument("--families", default="above,hit", help="which ladders to log (crypto-alts-logger logs only hit)")
     ap.add_argument("--once", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     assets = [x.strip() for x in a.assets.split(",") if x.strip()]
+    families = tuple(x.strip() for x in a.families.split(",") if x.strip())
     con = init(a.db)
     log.info("book_logger v3: levels=%d interval=%ds assets=%s", a.levels, a.interval, ",".join(assets))
     last_refresh = 0; miss = {}
@@ -220,7 +223,7 @@ def main():
         t0 = time.time(); now = int(t0)
         try:
             if now - last_refresh > 600:
-                for asset in assets: refresh_markets(con, asset, now)
+                for asset in assets: refresh_markets(con, asset, now, families)
                 last_refresh = now
             tick(con, assets, a.levels, miss)
         except Exception as e:

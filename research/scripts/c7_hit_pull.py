@@ -81,13 +81,13 @@ def fetch_klines(symbol, s, e):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--asset", default="ethereum", choices=["ethereum", "bitcoin"])
+    ap.add_argument("--asset", default="ethereum", choices=["ethereum", "bitcoin", "solana", "xrp"])
     ap.add_argument("--days", type=int, default=200); ap.add_argument("--out", required=True)
     ap.add_argument("--skip-fills", action="store_true")
     ap.add_argument("--refresh-klines-days", type=int, default=0, help="re-download the last N days of 1m candles (repairs half-formed candles stored by earlier pulls)")
     ap.add_argument("--refresh-days", type=int, default=45, help="refetch fills of markets stored before pulls were tracked if they ended within this many days")
     a = ap.parse_args()
-    symbol = "ETHUSDT" if a.asset == "ethereum" else "BTCUSDT"
+    symbol = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT", "solana": "SOLUSDT", "xrp": "XRPUSDT"}[a.asset]
     con = duckdb.connect(a.out)
     con.execute("""CREATE TABLE IF NOT EXISTS markets(event_date DATE, market_id TEXT PRIMARY KEY, question TEXT, direction TEXT, strike DOUBLE,
         condition_id TEXT, yes_token TEXT, no_token TEXT, window_start BIGINT, window_end BIGINT, outcome INTEGER, volume DOUBLE, created_at TEXT, closed BOOLEAN)""")

@@ -42,10 +42,11 @@ fresh() {  # fresh <label> <db> <table> <pull start, unix seconds>
 T=$(date +%s); run "daily ladder books" deploy/pull_books.sh; run "daily books match the droplet" deploy/check_sync.sh; fresh "daily books" research/data/books.sqlite books "$T"
 T=$(date +%s); run "deribit quotes" deploy/pull_deribit.sh; fresh "deribit quotes" research/data/deribit.sqlite options "$T"
 T=$(date +%s); run "weekly/monthly books" deploy/pull_period.sh; fresh "weekly/monthly books" research/data/books_period.sqlite books "$T"
+T=$(date +%s); run "Solana/XRP daily books" deploy/pull_alts.sh; fresh "Solana/XRP daily books" research/data/books_alts.sqlite books "$T"
 
-SIZES=$(ls -lh research/data/books.sqlite research/data/deribit.sqlite research/data/books_period.sqlite 2>/dev/null | awk '{printf "%s %s  ", $5, $9}')
+SIZES=$(ls -lh research/data/books.sqlite research/data/deribit.sqlite research/data/books_period.sqlite research/data/books_alts.sqlite 2>/dev/null | awk '{printf "%s %s  ", $5, $9}')
 if [ "${#PROBLEMS[@]}" -eq 0 ]; then
-  MSG="OK $(date '+%Y-%m-%d %H:%M') - all three copies current and matching"
+  MSG="OK $(date '+%Y-%m-%d %H:%M') - all copies current and matching"
 else
   MSG="PROBLEM $(date '+%Y-%m-%d %H:%M') - $(IFS='; '; echo "${PROBLEMS[*]}")"
   osascript -e "display notification \"${MSG//\"/}\" with title \"crypto-bot data pull\" sound name \"Basso\"" >/dev/null 2>&1 || true

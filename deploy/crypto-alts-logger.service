@@ -1,0 +1,15 @@
+[Unit]
+Description=Polymarket Solana/XRP daily touch-ladder order-book logger (research, public data only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crypto-bot
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/logger/book_logger.py --db /root/crypto-bot/data/books_alts.sqlite --assets solana,xrp --families hit --interval 120
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
