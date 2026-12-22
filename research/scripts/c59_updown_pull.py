@@ -41,7 +41,7 @@ def find(asset, win, t0):
     return None
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--days", type=int, default=30); ap.add_argument("--data-dir", default="research/data"); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--days", type=int, default=30); ap.add_argument("--windows", default="60,240", help="window lengths in minutes to pull; the check-in uses 240 only"); ap.add_argument("--data-dir", default="research/data"); a = ap.parse_args(); wins = a.windows.split(",")
     con = duckdb.connect(os.path.join(a.data_dir, "updown.duckdb")); log = open(os.path.join(a.data_dir, "c59_updown_pull.log"), "a")
     con.execute("CREATE TABLE IF NOT EXISTS markets(slug TEXT PRIMARY KEY, asset TEXT, win_min INTEGER, t0 BIGINT, t1 BIGINT, condition_id TEXT, up_token TEXT, down_token TEXT, outcome INTEGER, volume DOUBLE, description TEXT, pulled_ts BIGINT)")
     con.execute("CREATE TABLE IF NOT EXISTS fills(condition_id TEXT, ts BIGINT, price DOUBLE, size DOUBLE, side TEXT, token TEXT, label TEXT, wallet TEXT, tx TEXT)")
@@ -49,8 +49,8 @@ def main():
     now = int(time.time()); last = (now - 7200) // 3600 * 3600; todo = []
     for t1 in range(last, last - a.days * 86400, -3600):                       # newest first; only windows that ended at least two hours ago
         for asset in FULL:
-            todo.append((asset, 60, t1 - 3600))
-            if datetime.fromtimestamp(t1 - 4 * 3600, NY).hour % 4 == 0: todo.append((asset, 240, t1 - 4 * 3600))
+            if "60" in wins: todo.append((asset, 60, t1 - 3600))
+            if "240" in wins and datetime.fromtimestamp(t1 - 4 * 3600, NY).hour % 4 == 0: todo.append((asset, 240, t1 - 4 * 3600))
     todo = [x for x in todo if x not in done]; T = time.time(); found = {60: 0, 240: 0}; nf = miss = err = 0
     for i, (asset, win, t0) in enumerate(todo):
         if i == 24 and not done and not sum(found.values()): sys.exit("\nSTOPPED: none of the 24 newest markets was found (the slug format may have changed). Tell Claude.")

@@ -43,8 +43,9 @@ T=$(date +%s); run "daily ladder books" deploy/pull_books.sh; run "daily books m
 T=$(date +%s); run "deribit quotes" deploy/pull_deribit.sh; fresh "deribit quotes" research/data/deribit.sqlite options "$T"
 T=$(date +%s); run "weekly/monthly books" deploy/pull_period.sh; fresh "weekly/monthly books" research/data/books_period.sqlite books "$T"
 T=$(date +%s); run "Solana/XRP daily books" deploy/pull_alts.sh; fresh "Solana/XRP daily books" research/data/books_alts.sqlite books "$T"
+T=$(date +%s); run "4-hour up/down books" deploy/pull_updown.sh; fresh "4-hour up/down books" research/data/books_updown.sqlite books "$T"
 
-SIZES=$(ls -lh research/data/books.sqlite research/data/deribit.sqlite research/data/books_period.sqlite research/data/books_alts.sqlite 2>/dev/null | awk '{printf "%s %s  ", $5, $9}')
+SIZES=$(ls -lh research/data/books.sqlite research/data/deribit.sqlite research/data/books_period.sqlite research/data/books_alts.sqlite research/data/books_updown.sqlite 2>/dev/null | awk '{printf "%s %s  ", $5, $9}')
 if [ "${#PROBLEMS[@]}" -eq 0 ]; then
   MSG="OK $(date '+%Y-%m-%d %H:%M') - all copies current and matching"
 else
