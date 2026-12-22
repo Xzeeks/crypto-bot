@@ -60,6 +60,11 @@ LATE = dict(hours=3, z=(3, 6), limit=0.99, frozen="2026-12-11")
 # 12-18 hours left (06:00-12:00 New York), Yes at 0.25 or less, one trade per asset per event-day, stake 1% of the capital. Two versions side by
 # side: every week, and only when the price is down 3% or more over the past 7 days at the snapshot.
 DNY = dict(hours=(12, 18), pct=(3, 5), limit=0.25, stake=0.01, fall=-3.0, frozen="2026-12-13")
+# Close-ladder candidate (section 16), frozen 2026-12-23 after c60_above_second_dimension.py: "above" ladder, last hour before the noon-ET close, either side
+# (Yes on a strike below the price, No on a strike above it), level at least 2 typical moves away in BOTH measures of a move - the usual 30-day volatility
+# and the last 4 hours' minutes - at 0.975 or less. The first level to qualify per asset, side and event-day (nearest first), held to the close.
+# coef = c60's loss model fitted on 2020-24 candles (const, ln z30, ln z4, z30, z4, weekend, ln(minutes left / 60)); used only to print how many losses to expect.
+ABV = dict(hours=1, k=2.0, limit=0.975, frozen="2026-12-23", coef=[-0.931416, -0.062131, -0.688364, -0.256166, -0.531314, -0.235843, 0.265315])
 SHORT = {"ethereum": "ETH", "bitcoin": "BTC"}; PRE = {"ethereum": "eth", "bitcoin": "btc"}
 KEYS = ["event_date", "direction", "strike"]
 DOW = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -156,7 +161,7 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 con = sqlite3.connect(a.db)
-trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows, addon_rows, second_rows = [], [], set(), [], [], [], [], [], [], []
+trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows, addon_rows, second_rows, abv_rows = [], [], set(), [], [], [], [], [], [], [], []
 stale_n = {}
 for asset in ("ethereum", "bitcoin"):
     K = load_k(asset); RNG = None; DV = load_dvol(asset) if MODEL_IV else None
@@ -292,6 +297,25 @@ for asset in ("ethereum", "bitcoin"):
                 g = g.assign(win=o if c["side"] == "yes" else 1 - o).dropna(subset=["win"])
                 g["usd"] = g["size"] * g.px; g["pnl"] = g["size"] * (g.win - g.px)
                 makers.append(g.assign(cell=name)[["cell", "event_date", "usd", "pnl", "px"]])
+        if fam == "above" and K is not None:
+            # --- section 16: the close-ladder candidate. Recent volatility uses only candles that had finished by the snapshot (240 of them, at least 200 present).
+            aq = b[(b.hours > 0) & (b.hours <= ABV["hours"]) & b.best_bid.notna() & b.best_ask.notna()].copy(); aq["below"] = aq.strike < aq.spot; aq["d"] = np.log(aq.strike / aq.spot).abs()
+            aq = aq[(np.where(aq.below, aq.best_ask, 1 - aq.best_bid) <= ABV["limit"] + EPS) & (np.where(aq.below, aq.best_ask, 1 - aq.best_bid) > 0.5)].sort_values(["ts", "d"]); done_a = set(); s4_ = {}
+            for r in aq.itertuples():
+                if (r.below, r.event_date) in done_a: continue
+                tg_ = tag(K, "carry", r.ts, r.event_date, r.spot)
+                if tg_["rv"] is None or tg_["rv"] <= 0: continue
+                m_ = (int(r.ts) // 60) * 60 - 60                                      # open time of the last finished candle
+                if m_ not in s4_:
+                    v_ = K[0].reindex(range(m_ - 240 * 60, m_ + 60, 60)).ffill(limit=3); l_ = np.diff(np.log(v_.values)); l_ = l_[~np.isnan(l_)]; s4_[m_] = math.sqrt((l_ ** 2).mean() * 1440) if len(l_) >= 200 else np.nan
+                q_ = math.sqrt(r.hours / 24); z30 = r.d / (tg_["rv"] / 100 / math.sqrt(365) * q_); z4 = r.d / (s4_[m_] * q_) if s4_[m_] > 0 else np.nan
+                if not (z30 >= ABV["k"] and z4 >= ABV["k"]): continue
+                side_ = "yes" if r.below else "no"; cost, shares = walk(r, side_, ABV["limit"], a.cap)
+                if cost < a.min_trade or shares < 5: continue
+                done_a.add((r.below, r.event_date)); o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else (o if r.below else 1 - o); vw = cost / shares; c_ = ABV["coef"]
+                pl_ = 1 / (1 + math.exp(-(c_[0] + c_[1] * math.log(z30) + c_[2] * math.log(z4) + c_[3] * z30 + c_[4] * z4 + c_[5] * (tg_["dow"] in ("Sat", "Sun")) + c_[6] * math.log(r.hours))))
+                abv_rows.append(dict(strategy="above2", cell=f"{SHORT[asset]} {'below' if r.below else 'above'}", asset=asset, code="abvYes" if r.below else "abvNo", side=side_, event=r.event_date, dow=tg_["dow"], market=f"{r.strike:g}", entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"),
+                                     mins_left=round(r.hours * 60, 1), pct=round(r.d * 100, 2), mv30=round(z30, 2), mv4=round(z4, 2), vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), exp_loss=round(pl_, 4), win=win, pnl=None if win is None else shares * win - cost))
         if fam == "hit" and K is not None:
             # --- section 11: the late-window candidate. First snapshot per level that meets every condition; the cap is per direction, per asset, per event-day.
             lq = b[(b.hours > 0) & (b.hours <= LATE["hours"]) & (b.pct > 0) & b.best_bid.notna()]
@@ -614,6 +638,20 @@ if len(S15):
     print("\nevery second trade:"); print(S15[["cell", "event", "first_market", "first_entry", "market", "entry", "mins_after", "hrs", "pct", "mv", "vwap", "usd", "win", "pnl"]].round(3).to_string(index=False))
     S15.to_pickle(os.path.join(a.data_dir, "c11_second.pkl"))
 else: print("no second trades yet")
+
+# ---------- 16. the close-ladder candidate ----------
+S16 = pd.DataFrame(abv_rows)
+print(f"\n=== 16. CLOSE-LADDER CANDIDATE (frozen {ABV['frozen']}; event-days after that are out of sample) ===")
+print(f"'Above' ladder, last hour before the noon close: Yes on a strike below the price or No on one above it, {ABV['k']:g}+ typical moves away on BOTH the 30-day and the last-4-hours measure, {ABV['limit']} or less.")
+print(f"One level per asset, side and event-day, up to ${a.cap:g}. 'expected_lost' and 'expected_net' come from 2020-24 candles: c60 expected about +0.9% on stake, so read the result against them, not against zero losses.")
+if S16.empty: print("no close-ladder candidate trades yet")
+else:
+    S16.to_pickle(os.path.join(a.data_dir, "c11_above2.pkl")); R16 = S16.dropna(subset=["pnl"]).copy(); R16["net"] = R16.pnl - R16.fee; R16["exp_net"] = R16.usd * ((1 - R16.exp_loss) / R16.vwap - 1) - R16.fee; rows = []
+    for lab, x in (("whole period", R16), (f"forward only (after {ABV['frozen']})", R16[R16.event > ABV["frozen"]]), ("ETH", R16[R16.asset == "ethereum"]), ("BTC", R16[R16.asset == "bitcoin"]), ("Yes, strike below", R16[R16.code == "abvYes"]), ("No, strike above", R16[R16.code == "abvNo"])):
+        if x.empty: rows.append(dict(book=lab, trades=0)); continue
+        rows.append(dict(book=lab, trades=len(x), lost=int((x.win == 0).sum()), expected_lost=round(x.exp_loss.sum(), 1), avg_price=round(np.average(x.vwap, weights=x.usd), 4), staked=round(x.usd.sum()), median_stake=round(x.usd.median()), net=round(x.net.sum(), 2), roi=f"{x.net.sum() / x.usd.sum():+.1%}",
+                         expected_net=round(x.exp_net.sum(), 2), days=x.event.nunique(), worst_day=round(x.groupby("event").net.sum().min(), 2)))
+    print(pd.DataFrame(rows).to_string(index=False)); print("\nevery trade:"); print(S16[["cell", "event", "dow", "market", "entry", "mins_left", "pct", "mv30", "mv4", "vwap", "usd", "exp_loss", "win", "pnl"]].round(3).to_string(index=False))
 
 # ---------- 12. the downside-Yes candidate ----------
 S12 = pd.DataFrame(dny_rows)
