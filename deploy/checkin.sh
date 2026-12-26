@@ -24,6 +24,11 @@ for PAIR in SOLUSDT:sol XRPUSDT:xrp BTCUSDT:btc ETHUSDT:eth; do add "${PAIR%%:*}
 add "monthly ladders (paper)"  "$D/c49_period_paper.txt" "$P $S/c49_period_paper.py"
 add "4-hour up/down trades"   "" "$P $S/c59_updown_pull.py --days 12 --windows 240"
 add "4-hour up/down (paper)"   "$D/c62_updown_paper.txt" "$P $S/c62_updown_paper.py"
+add "SOL minute prices"       "" "$P $S/c7_hit_pull.py --asset solana --days 5 --skip-fills --out $D/sol_hit.duckdb"
+add "XRP minute prices"       "" "$P $S/c7_hit_pull.py --asset xrp --days 5 --skip-fills --out $D/xrp_hit.duckdb"
+add "SOL/XRP 4-hour trades"   "" "$P $S/c59_updown_pull.py --days 12 --windows 240 --assets sol,xrp --out updown_more.duckdb"
+add "daily up/down trades"    "" "$P $S/c59_updown_pull.py --days 12 --windows 1440 --assets btc,eth,sol,xrp --out updown_more.duckdb"
+add "other up/down (paper)"   "$D/c66_updown_more_paper.txt" "$P $S/c66_updown_more_paper.py"
 add "live against its rule"    "$D/c54_live_vs_shadow.txt" "$P $S/c54_live_vs_shadow.py"
 N=${#CMDS[@]}; T0=$(date +%s)
 for ((i = 0; i < N; i++)); do

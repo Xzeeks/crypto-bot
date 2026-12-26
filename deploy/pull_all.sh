@@ -44,8 +44,9 @@ T=$(date +%s); run "deribit quotes" deploy/pull_deribit.sh; fresh "deribit quote
 T=$(date +%s); run "weekly/monthly books" deploy/pull_period.sh; fresh "weekly/monthly books" research/data/books_period.sqlite books "$T"
 T=$(date +%s); run "Solana/XRP daily books" deploy/pull_alts.sh; fresh "Solana/XRP daily books" research/data/books_alts.sqlite books "$T"
 T=$(date +%s); run "4-hour up/down books" deploy/pull_updown.sh; fresh "4-hour up/down books" research/data/books_updown.sqlite books "$T"
+run "other up/down books" deploy/pull_updown_more.sh          # no freshness check: it only logs the last 150 minutes of a window
 
-SIZES=$(ls -lh research/data/books.sqlite research/data/deribit.sqlite research/data/books_period.sqlite research/data/books_alts.sqlite research/data/books_updown.sqlite 2>/dev/null | awk '{printf "%s %s  ", $5, $9}')
+SIZES=$(ls -lh research/data/books.sqlite research/data/deribit.sqlite research/data/books_period.sqlite research/data/books_alts.sqlite research/data/books_updown.sqlite research/data/books_updown_more.sqlite 2>/dev/null | awk '{printf "%s %s  ", $5, $9}')
 if [ "${#PROBLEMS[@]}" -eq 0 ]; then
   MSG="OK $(date '+%Y-%m-%d %H:%M') - all copies current and matching"
 else

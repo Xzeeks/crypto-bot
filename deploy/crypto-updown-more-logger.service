@@ -1,0 +1,15 @@
+[Unit]
+Description=Polymarket SOL/XRP 4-hour and daily up-or-down order-book logger (research, public data only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crypto-bot
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/logger/updown_logger.py --db /root/crypto-bot/data/books_updown_more.sqlite --interval 60 --max-left 150 --series "4h:sol,xrp 1d:btc,eth,sol,xrp"
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
