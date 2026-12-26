@@ -1,0 +1,15 @@
+[Unit]
+Description=4-hour Up or Down trader (BTC, ETH) - DRY unless /root/crypto-bot/data/trader_mode_updown says live
+After=network-online.target crypto-updown-logger.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/crypto-bot
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/trader/updown_trader.py --size 10
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

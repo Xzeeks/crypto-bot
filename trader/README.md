@@ -98,3 +98,10 @@ Status at any time:
 5. Watch the first order end to end (Lark alert, `--status`, and the position on polymarket.com).
 
 Back to dry: `ssh nba-droplet "rm /root/crypto-bot/data/trader_mode"`. Stop everything now: `ssh nba-droplet "touch /root/crypto-bot/KILL_CRYPTO"`.
+
+## 4-hour Up or Down trader (added 2026-12-26)
+`trader/updown_trader.py`, service `crypto-updown-trader`. Runs the frozen paper rule c62 with its own mode file, stake and halt; `live_trader.py` is not involved.
+- live: `echo live > /root/crypto-bot/data/trader_mode_updown`; dry: remove that file; resume after a loss: `touch /root/crypto-bot/RESUME_UPDOWN`; `KILL_CRYPTO` stops both traders.
+- $ a trade: `--size` in `deploy/crypto-updown-trader.service` (10 to start).
+- positions: table `ud_positions` in `data/trader.sqlite`; offline checks: `trader/updown_sim_check.py`.
+- it shares the wallet: its open trades lower the free cash that `live_trader.py` sizes from.
