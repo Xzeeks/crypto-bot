@@ -13,10 +13,10 @@ import argparse, os, sqlite3, sys
 from datetime import datetime, timedelta
 import duckdb, numpy as np, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from trader.core import Engine, NY, load_fed_days, load_min_moves, load_rules, midnight
+from trader.core import Engine, NY, load_day_moves, load_fed_days, load_min_moves, load_rules, midnight
 
 ap = argparse.ArgumentParser(); ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--cap", type=float, default=250, help="must be the cap the review was run with (c11 default: a quarter of its --bankroll)")
-a = ap.parse_args(); PRE = {"ethereum": "eth", "bitcoin": "btc"}
+ap.add_argument("--day-moves-from", default=None, help="TEST ONLY: apply the weekday minimums from this event-day (run c11 with the same option first)"); a = ap.parse_args(); PRE = {"ethereum": "eth", "bitcoin": "btc"}
 
 
 class Hist:
@@ -51,7 +51,7 @@ class Hist:
 
 con = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
 ws = {(f, s, e, d, float(k)): max(midnight(e), cr or 0) for f, s, e, d, k, cr in con.execute("SELECT family, asset, event_date, direction, strike, created_ts FROM markets")}
-FED = load_fed_days(); RULES = load_rules(); MOVES = load_min_moves(); eng = Engine(Hist(), a.cap, 0.0, FED, RULES, MOVES); got = []
+FED = load_fed_days(); RULES = load_rules(); MOVES = load_min_moves(); DAYM = load_day_moves(); DAYM = (DAYM[0], a.day_moves_from or DAYM[1]); eng = Engine(Hist(), a.cap, 0.0, FED, RULES, MOVES, DAYM); got = []
 for asset in PRE:
     b = pd.read_sql("SELECT ts, family, event_date, direction, strike, resolve_ts, spot, best_bid, best_ask, bids_json, asks_json FROM books WHERE asset = ? ORDER BY ts", con, params=(asset,))
     b["best_bid"] = b.best_bid.astype(object).where(b.best_bid.notna(), None); b["best_ask"] = b.best_ask.astype(object).where(b.best_ask.notna(), None)

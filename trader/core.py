@@ -53,6 +53,27 @@ def load_min_moves(path=None):
         return None
 
 
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def load_day_moves(path=None):
+    """Stricter minimums for some New York weekdays (trader/live_rules.json, "min_moves_by_day" and "min_moves_by_day_from").
+    -> ({weekday number: moves}, first event-day they apply to); ({}, None) when there are none. A misspelt weekday raises, so it cannot be ignored silently."""
+    try:
+        with open(path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_rules.json")) as fh: j = json.load(fh)
+    except FileNotFoundError:
+        return {}, None
+    d = {WEEKDAYS.index(k): float(v) for k, v in (j.get("min_moves_by_day") or {}).items()}
+    return (d, j.get("min_moves_by_day_from")) if d else ({}, None)
+
+
+def need_moves(base, day_moves, event_date):
+    """The minimum that applies to one event-day: `base`, or the weekday's own figure where that is stricter. It never loosens the rule."""
+    if base is None or not day_moves or not day_moves[0]: return base
+    if day_moves[1] and event_date < day_moves[1]: return base
+    return max(base, day_moves[0].get(datetime.fromisoformat(event_date).weekday(), base))
+
+
 def moves_away(pct, hours, rv):
     """Distance in typical moves for the time left. rv = the past 30 days' volatility, annualised %, known at the day's start (c11's 'rv').
     One typical move = rv / sqrt(365) (a day's move, %) scaled by sqrt(hours left / 24). None when rv is not known."""
@@ -104,11 +125,12 @@ class Engine:
       rv(asset, date)                                 the past 30 days' volatility, annualised %, as known at 00:00 ET of that date, or None (only used with min_moves)
     State (what has been entered, and how much of each cap is used) lives in `seen` and `spent`; the caller restores it after a restart.
     """
-    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=(), rules=None, min_moves=None):
+    def __init__(self, prices, cap, min_shares=0.0, no_sell_up_days=(), rules=None, min_moves=None, day_moves=None):
         self.prices, self.cap, self.min_shares = prices, float(cap), float(min_shares)
         self.rules = None if rules is None else set(rules)   # rule codes that may trade; None = all of v1's rules
         self.no_sell_up_days = set(no_sell_up_days)   # event-days on which sell upside takes no trade (Fed decision days)
         self.min_moves = None if min_moves is None else float(min_moves)   # touch rules only: a level must be at least this many typical moves away (None = no such rule)
+        self.day_moves = day_moves                                         # load_day_moves(): stricter minimums on some weekdays (Sunday), or None
         self.seen = set()          # (code, asset, event_date, direction, strike)
         self.over = []             # report only: levels that passed everything after the cell's cap for the day was used (a 'second trade'); the caller reads and clears it
         self.first_ts = {}         # cap_key -> snapshot time of the cell's first intent of the day
@@ -148,7 +170,7 @@ class Engine:
                 mv = None
                 if self.min_moves is not None and c["fam"] == "hit":       # not far enough yet in typical moves: look again next tick, as time runs down
                     mv = moves_away(pct, hours, self.prices.rv(asset, datetime.fromtimestamp(int(ts), NY).date()))
-                    if mv is None or mv < self.min_moves: continue
+                    if mv is None or mv < need_moves(self.min_moves, self.day_moves, r["event_date"]): continue
                 self.seen.add(key)                                   # one look per level per day, as in the shadow review
                 ck = (c["code"], asset, r["event_date"])
                 cost, shares, worst = walk(r["bids_json"], r["asks_json"], c["side"], c["limit"], self.cap - self.spent.get(ck, 0.0))

@@ -51,7 +51,7 @@ import argparse, json, logging, math, os, sqlite3, sys, time
 from datetime import datetime, timedelta, timezone
 import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from trader.core import CELLS, Engine, NY, SHORT, load_fed_days, load_min_moves, load_rules, midnight, moves_away, window_end
+from trader.core import CELLS, Engine, NY, SHORT, WEEKDAYS, load_day_moves, load_fed_days, load_min_moves, load_rules, midnight, moves_away, need_moves, window_end
 from trader import queue_schema
 
 ap = argparse.ArgumentParser()
@@ -70,7 +70,7 @@ ap.add_argument("--status", action="store_true"); ap.add_argument("--test-alert"
 a = ap.parse_args()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"); log = logging.getLogger("trader")
 BINANCE = "https://data-api.binance.vision/api/v3/klines"; SYMBOL = {"ethereum": "ETHUSDT", "bitcoin": "BTCUSDT"}
-ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"; FED = load_fed_days(); RULES = load_rules(); OFF = [c["code"] for c in CELLS if c["code"] not in RULES]; MOVES = load_min_moves()
+ASSETS = a.assets.split(","); STRATEGY = "crypto_v1"; FED = load_fed_days(); RULES = load_rules(); OFF = [c["code"] for c in CELLS if c["code"] not in RULES]; MOVES = load_min_moves(); DAYM = load_day_moves()
 now = lambda: time.time()
 iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
 nyt = lambda t: datetime.fromtimestamp(t, NY).strftime("%m-%d %H:%M")
@@ -243,13 +243,13 @@ def last_look(it):
     except Exception as e: return False, f"could not read the price or the book ({type(e).__name__})", d
     c = next(x for x in CELLS if x["code"] == it["code"]); plo = (c["pct"][it["asset"]] if isinstance(c["pct"], dict) else c["pct"])[0]
     hours = (window_end(it["event_date"]) - now()) / 3600; pct = (it["strike"] - spot) / spot * 100 if it["direction"] == "↑" else (spot - it["strike"]) / spot * 100
-    mv = moves_away(pct, hours, PRICES.rv(it["asset"], datetime.fromtimestamp(int(now()), NY).date())) if MOVES else None
+    mv = moves_away(pct, hours, PRICES.rv(it["asset"], datetime.fromtimestamp(int(now()), NY).date())) if MOVES else None; need = need_moves(MOVES, DAYM, it["event_date"])
     d.update(spot=spot, ask=ask, pct=round(pct, 2), moves=None if mv is None else round(mv, 2), snap_spot=it["spot"], snap_px=it["best_px"], ms=round((time.time() - t0) * 1000))
     # a trade is taken the first minute it qualifies, so it starts on the edge of the rule and ordinary jitter (about 0.05% a minute) would push it back and forth:
     # the fresh price is allowed --last-look-slack inside each limit. A real move toward the level in those seconds is far bigger than that.
     sl = a.last_look_slack
     if pct < plo - sl - 1e-9: return False, f"the price moved toward the level: now {pct:.2f}% away against the rule's {plo:g}% (it was {it['pct']:.2f}% in the snapshot)", d
-    if MOVES and (mv is None or mv < MOVES - sl - 1e-9): return False, f"the price moved toward the level: now {'?' if mv is None else format(mv, '.2f')} typical moves away against the rule's {MOVES:g}", d
+    if MOVES and (mv is None or mv < need - sl - 1e-9): return False, f"the price moved toward the level: now {'?' if mv is None else format(mv, '.2f')} typical moves away against the rule's {need:g}", d
     if ask is None: return False, "nothing is on offer in the book now", d
     if ask > it["limit_px"] + 1e-9: return False, f"the book moved away: now {ask:.3f}, above the order's limit {it['limit_px']:.3f}", d
     if ask < it["best_px"] - a.last_look_drop - 1e-9: return False, f"the price dropped suddenly: {ask:.3f} now against {it['best_px']:.3f} in the snapshot", d
@@ -312,7 +312,7 @@ def get_mode():
 
 def make_engine(mode):
     """Rebuild what has been entered, and how much of each cap is used, from this mode's ledger rows (last three event-days)."""
-    e = Engine(PRICES, a.cap, a.min_shares, FED, RULES, MOVES); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
+    e = Engine(PRICES, a.cap, a.min_shares, FED, RULES, MOVES, DAYM); since = (datetime.fromtimestamp(now(), NY).date() - timedelta(days=2)).isoformat()
     for code, asset, ed, d, k, st, cost, want in db.execute("SELECT code, asset, event_date, direction, strike, status, cost, want_cost FROM positions WHERE mode=? AND event_date>=?", (mode, since)):
         e.seen.add((code, asset, ed, d, float(k))); ck = (code, asset, ed); e.spent[ck] = e.spent.get(ck, 0.0) + (want if st == "working" else (cost or 0.0))
     for code, asset, ed, t0 in db.execute("SELECT code, asset, event_date, MIN(entry_ts) FROM positions WHERE mode=? AND event_date>=? AND cost>0 GROUP BY 1, 2, 3", (mode, since)): e.first_ts[(code, asset, ed)] = int(t0)
@@ -530,7 +530,7 @@ def start():
     sizing = (f"AUTOMATIC SIZE in live mode: {a.share:.0%} of the wallet / {a.slots} a trade, at most ${a.cap_max:g}" + ("; SECOND TRADES are ordered (one per rule, asset and day, from free cash)" if a.second_trades else "") + (f" (now ${ac[0]:.2f} a trade on a wallet of ${ac[1]:,.2f})" if ac else " (no wallet reading yet)") + f"; stops after any losing trade; dry mode ${a.cap:g} a trade"
               if a.auto_size else f"cap ${a.cap:g} per rule per asset per day, bankroll ${a.bankroll:g}{' + realised profit (now $%.2f)' % bankroll_now(mode) if a.compound else ''}, halt at -${a.halt_loss:g}")
     ALERT.send(f"started in {mode.upper()} mode: v1, {sizing}; "
-               f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}); rules on: {', '.join(sorted(RULES))}" + (f"; OFF: {', '.join(OFF)}" if OFF else "") + (f"; touch levels at least {MOVES:g} typical moves away" if MOVES else "") + f".\n{summary('live')}\n{summary('dry')}")
+               f"sell-upside stands down on Fed decision days (next: {nxt or 'none listed'}); rules on: {', '.join(sorted(RULES))}" + (f"; OFF: {', '.join(OFF)}" if OFF else "") + (f"; touch levels at least {MOVES:g} typical moves away" + "".join(f", {WEEKDAYS[k]} {v:g}" for k, v in sorted(DAYM[0].items())) if MOVES else "") + f".\n{summary('live')}\n{summary('dry')}")
     return st
 
 def main():

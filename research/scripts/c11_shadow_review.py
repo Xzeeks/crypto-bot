@@ -28,6 +28,7 @@ ap.add_argument("--bankroll", type=float, default=1000, help="capital put on the
 ap.add_argument("--min-trade", type=float, default=5, help="sized books skip a trade smaller than this ($)")
 ap.add_argument("--trades", action="store_true", help="also print every individual trade")
 ap.add_argument("--moves-k", type=float, default=None, help="TEST ONLY: run section 13 with another multiple than the frozen one. It rewrites c11_trades.pkl, so rerun without it afterwards.")
+ap.add_argument("--day-moves-from", default=None, help="TEST ONLY: apply section 13's Sunday minimum from this event-day. It rewrites c11_trades.pkl: use a scratch --data-dir.")
 ap.add_argument("--fee-rate", type=float, default=0.01, help="Polymarket taker fee rate for these markets: fee = shares x rate x price x (1 - price). 0.01 = 'Crypto, all other markets' in the fee table as of 2026-11-28")
 ap.add_argument("--model-iv", default="research/c28_model.json", help="frozen implied-vol version of the sizing model from c28_regime_study.py --save-model (section 9)")
 ap.add_argument("--model", default="research/c18_model.json", help="frozen loss-probability model and sizing settings from c18_sizing.py --save-model (section 8)")
@@ -129,6 +130,14 @@ def zscore(code, pct, rv): return pct / (rv / np.sqrt(365) * np.sqrt(H3[code] / 
 # typical moves away for the time LEFT at the snapshot (one typical move = rv / sqrt(365), scaled by sqrt(hours left / 24)). It only tightens v1.
 MOVES = dict(k=2.25, frozen="2026-12-13")          # set to 2.25 on the day it was frozen, after 2.0 / 2.25 / 2.5 were compared; no forward day had been seen
 if a.moves_k is not None: MOVES["k"] = a.moves_k
+# Sunday (New York) minimum, live from event-day 2026-12-27 after c70 and c71: 2.9 typical moves instead of 2.25. Earlier Sundays keep 2.25, because that is what
+# the live trader ran then; sections 13, 14 and 15 and the 'v1, live rule' row all follow it. Same figures as trader/live_rules.json "min_moves_by_day".
+SUNDAY = dict(k=2.9, start=a.day_moves_from or "2026-12-27")
+def need13(ed): return max(MOVES["k"], SUNDAY["k"]) if ed >= SUNDAY["start"] and datetime.fromisoformat(ed).weekday() == 6 else MOVES["k"]
+# Friday/Saturday candidate (section 17), frozen 2026-12-27 after c69-c71: the live 'hit' rule on New York Fridays and Saturdays with 1.75 typical moves instead of
+# 2.25 and levels from 1.5% away instead of 3% (up) and 4% (down). Everything else is as live: hours, 24h condition, 7% at most, No at 0.975 or less. PAPER only.
+# Since 2020 the nearest allowed level was hit on 2.9% of these evenings, against 0.6% for the live rule (c71).
+QUIET = dict(days=(4, 5), k=1.75, pct=(1.5, 7), limit=0.975, frozen="2026-12-27")
 # Add-on candidate (section 14), frozen 2026-12-17 after c52_double_down.py: after a section-13 trade, ONE further purchase of the same level at the
 # first later snapshot where it STILL passes the whole rule (v1's band, window and 24h condition, at least MOVES["k"] typical moves away) and No can be
 # bought at least ADDON["d"] below the price paid first. The limit of the add-on is that lower price; it has its own cap (the same $ as a trade).
@@ -137,11 +146,11 @@ ADDON = dict(d=0.02, frozen="2026-12-17")
 # used up, ONE more level - the first other level to pass the whole rule afterwards - is bought with a cap of its own (the same $ as a trade). Both are held.
 SECOND = dict(frozen="2026-12-17")
 def moves_left(pct, hours, rv): return pct / (rv / math.sqrt(365) * math.sqrt(hours / 24)) if rv is not None and rv == rv and rv > 0 and hours > 0 else np.nan
-def passes(strategy, code, asset, pct, tg, hours=None):
+def passes(strategy, code, asset, pct, tg, hours=None, ed=None):
     if strategy == "none": return True
     if not tg["keep"]: return False                      # v1 is the base of v2, v3 and v1m
     if strategy == "v1m" and code in ("sellDn", "sellUp"):
-        z = moves_left(pct, hours, tg["rv"]); return bool(z == z and z >= MOVES["k"])
+        z = moves_left(pct, hours, tg["rv"]); return bool(z == z and z >= (MOVES["k"] if ed is None else need13(ed)))
     if strategy in ("v1", "v1m") or code == "buyT": return True
     if strategy == "v2":
         if code == "carry": return pct >= 6 and tg["dow"] not in ("Mon", "Tue")
@@ -161,7 +170,7 @@ def walk(r, side, limit, rem):
     return cost, shares
 
 con = sqlite3.connect(a.db)
-trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows, addon_rows, second_rows, abv_rows = [], [], set(), [], [], [], [], [], [], [], []
+trades, makers, days_logged, strat, sized_cand, sized_cand_iv, late_rows, dny_rows, addon_rows, second_rows, abv_rows, quiet_rows = [], [], set(), [], [], [], [], [], [], [], [], []
 stale_n = {}
 for asset in ("ethereum", "bitcoin"):
     K = load_k(asset); RNG = None; DV = load_dvol(asset) if MODEL_IV else None
@@ -231,7 +240,7 @@ for asset in ("ethereum", "bitcoin"):
             tags = [tag(K, c["code"], ts_, ed_, sp_) for ts_, ed_, sp_ in zip(qq.ts, qq.event_date, qq.spot)]
             first_ts = qq.groupby(KEYS).ts.min().to_dict()
             for sname in ("none", "v1", "v2", "v3", "v1m"):
-                ok = np.array([passes(sname, c["code"], asset, p_, tg_, h_) for p_, tg_, h_ in zip(qq.pct, tags, qq.hours)], dtype=bool)
+                ok = np.array([passes(sname, c["code"], asset, p_, tg_, h_, e_) for p_, tg_, h_, e_ in zip(qq.pct, tags, qq.hours, qq.event_date)], dtype=bool)
                 if not ok.any(): continue
                 sel_ = qq[ok]; tsel = [tg_ for tg_, o_ in zip(tags, ok) if o_]
                 seen, spent7 = set(), {}; base14 = {}; first15 = {}; done15 = set()
@@ -317,6 +326,20 @@ for asset in ("ethereum", "bitcoin"):
                 abv_rows.append(dict(strategy="above2", cell=f"{SHORT[asset]} {'below' if r.below else 'above'}", asset=asset, code="abvYes" if r.below else "abvNo", side=side_, event=r.event_date, dow=tg_["dow"], market=f"{r.strike:g}", entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"),
                                      mins_left=round(r.hours * 60, 1), pct=round(r.d * 100, 2), mv30=round(z30, 2), mv4=round(z4, 2), vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), exp_loss=round(pl_, 4), win=win, pnl=None if win is None else shares * win - cost))
         if fam == "hit" and K is not None:
+            # --- section 17: the Friday/Saturday candidate. The cap is per rule, asset and event-day, first qualifying snapshot, nearest level first, as in section 13.
+            qd = b[b.event_date.map(lambda e_: datetime.fromisoformat(e_).weekday()).isin(QUIET["days"]) & b.pct.between(*QUIET["pct"]) & b.best_bid.notna()]
+            for c in (c_ for c_ in CELLS if c_["code"] in ("sellDn", "sellUp")):
+                qx = qd[(qd.direction == c["dirs"]) & qd.hours.between(*c["hours"])]; qx = qx[(1 - qx.best_bid) <= QUIET["limit"] + EPS].sort_values(["ts", "pct"]); seen_q, spent_q = set(), {}
+                for r in qx.itertuples():
+                    k_ = (r.event_date, r.direction, r.strike)
+                    if k_ in seen_q or a.cap - spent_q.get(r.event_date, 0.0) <= EPS: continue
+                    tg_ = tag(K, c["code"], r.ts, r.event_date, r.spot); mv_ = moves_left(r.pct, r.hours, tg_["rv"])
+                    if not tg_["keep"] or not (mv_ == mv_ and mv_ >= QUIET["k"]): continue
+                    seen_q.add(k_); cost, shares = walk(r, c["side"], QUIET["limit"], a.cap - spent_q.get(r.event_date, 0.0))
+                    if cost <= 0: continue
+                    spent_q[r.event_date] = spent_q.get(r.event_date, 0.0) + cost; o = out.get((r.event_date, r.direction, float(r.strike))); win = None if o is None else 1 - o; vw = cost / shares
+                    quiet_rows.append(dict(strategy="quiet", cell=f"{SHORT[asset]} {c['code']}", asset=asset, code=c["code"], side=c["side"], event=r.event_date, dow=tg_["dow"], market=f"{r.direction}{r.strike:g}", entry=datetime.fromtimestamp(r.ts, NY).strftime("%m-%d %H:%M"),
+                                           hrs=round(r.hours, 2), pct=round(r.pct, 2), mv=round(mv_, 2), r24=tg_["r24"], rv=tg_["rv"], vwap=round(vw, 4), usd=cost, fee=shares * a.fee_rate * vw * (1 - vw), win=win, pnl=None if win is None else shares * win - cost))
             # --- section 11: the late-window candidate. First snapshot per level that meets every condition; the cap is per direction, per asset, per event-day.
             lq = b[(b.hours > 0) & (b.hours <= LATE["hours"]) & (b.pct > 0) & b.best_bid.notna()]
             lq = lq[(1 - lq.best_bid) <= LATE["limit"] + EPS].sort_values(["ts", "pct"])
@@ -582,6 +605,7 @@ else:
 # ---------- 13. v1 + distance in typical moves ----------
 print(f"\n=== 13. V1 + AT LEAST {MOVES['k']:g} TYPICAL MOVES AWAY (frozen {MOVES['frozen']}, and the live trader's rule from that day; event-days after it are out of sample) ===")
 print(f"v1 as it stands, and for sell downside and sell upside the level must also be at least {MOVES['k']:g} typical moves away for the time left at the snapshot. One typical move = the past")
+print(f"From event-day {SUNDAY['start']} New York Sundays need {SUNDAY['k']:g} instead of {MOVES['k']:g} (c70, c71); earlier Sundays stay at {MOVES['k']:g}, as the live trader ran them.")
 print("30 days' daily move (rv / sqrt(365)) x sqrt(hours left / 24). v1's own bands still apply, so a trade can only move further away or later in the window, never closer. Carry is as in v1.")
 if len(S7) and (S7.strategy == "v1m").any():
     T13 = S7[S7.strategy.isin(["v1", "v1m"]) & S7.code.isin(["sellDn", "sellUp"])].copy(); T13["mv"] = [moves_left(p_, h_, r_) for p_, h_, r_ in zip(T13.pct, T13.hrs, T13.rv)]
@@ -653,6 +677,22 @@ else:
                          expected_net=round(x.exp_net.sum(), 2), days=x.event.nunique(), worst_day=round(x.groupby("event").net.sum().min(), 2)))
     print(pd.DataFrame(rows).to_string(index=False)); print("\nevery trade:"); print(S16[["cell", "event", "dow", "market", "entry", "mins_left", "pct", "mv30", "mv4", "vwap", "usd", "exp_loss", "win", "pnl"]].round(3).to_string(index=False))
 
+# ---------- 17. the Friday/Saturday candidate ----------
+S17 = pd.DataFrame(quiet_rows)
+print(f"\n=== 17. FRIDAY/SATURDAY CANDIDATE (frozen {QUIET['frozen']}; event-days after that are out of sample) ===")
+print(f"PAPER only. The live 'hit' rule on New York Fridays and Saturdays, but {QUIET['k']:g} typical moves instead of {MOVES['k']:g} and levels from {QUIET['pct'][0]:g}% away instead of 3% up / 4% down. Up to ${a.cap:g} per rule, asset and day.")
+print("c71 expected only a small gain over the live rule: since 2020 the nearest allowed level was hit on 2.9% of these evenings, against 0.6% for the live rule. Judge it against the live rule's row, not on its own.")
+if S17.empty: print("no Friday/Saturday candidate trades yet")
+else:
+    S17.to_pickle(os.path.join(a.data_dir, "c11_quiet.pkl")); R17 = S17.dropna(subset=["pnl"]).copy(); R17["net"] = R17.pnl - R17.fee; rows = []
+    L17 = S7[(S7.strategy == "v1m") & S7.code.isin(["sellDn", "sellUp"]) & S7.dow.isin(["Fri", "Sat"])].dropna(subset=["pnl"]).copy(); L17["net"] = L17.pnl - L17.fee
+    for lab, lo_ in (("whole period", ""), (f"forward only (after {QUIET['frozen']})", QUIET["frozen"])):
+        for nm, y in ((f"{QUIET['k']:g} moves, {QUIET['pct'][0]:g}%+", R17), (f"live rule ({MOVES['k']:g} moves)", L17)):
+            x = y[y.event > lo_]
+            if x.empty: rows.append(dict(period=lab, book=nm, trades=0)); continue
+            rows.append(dict(period=lab, book=nm, trades=len(x), lost=int((x.win == 0).sum()), avg_price=round(np.average(x.vwap, weights=x.usd), 4), staked=round(x.usd.sum()), net=round(x.net.sum(), 2), roi=f"{x.net.sum() / x.usd.sum():+.1%}", days=x.event.nunique(), worst_day=round(x.groupby("event").net.sum().min(), 2)))
+    print(pd.DataFrame(rows).to_string(index=False)); print("\nevery trade:"); print(S17[["cell", "event", "dow", "market", "entry", "hrs", "pct", "mv", "r24", "vwap", "usd", "win", "pnl"]].round(3).to_string(index=False))
+
 # ---------- 12. the downside-Yes candidate ----------
 S12 = pd.DataFrame(dny_rows)
 print(f"\n=== 12. DOWNSIDE-YES CANDIDATE (frozen {DNY['frozen']}; event-days after that are out of sample) ===")
@@ -689,13 +729,15 @@ if len(S7):
     rules_p = os.path.join(os.path.dirname(fed_p), "live_rules.json"); LIVE_RULES = set(json.load(open(rules_p))["rules"]) if os.path.exists(rules_p) else {"carry", "sellDn", "sellUp"}
     LIVE_MOVES = json.load(open(rules_p)).get("min_moves") if os.path.exists(rules_p) else None
     if LIVE_MOVES is not None and abs(float(LIVE_MOVES) - MOVES["k"]) > 1e-9: print(f"NOTE: the live trader's min_moves ({LIVE_MOVES}) is not section 13's {MOVES['k']:g}; the 'v1, live rule' row below uses section 13's trades and is NOT what live runs.")
+    DAY_ = json.load(open(rules_p)) if os.path.exists(rules_p) else {}
+    if DAY_.get("min_moves_by_day") != {"Sun": SUNDAY["k"]} or DAY_.get("min_moves_by_day_from") != SUNDAY["start"]: print("NOTE: the live trader's weekday minimums (trader/live_rules.json) are not section 13's Sunday minimum; the 'v1, live rule' row is NOT what live runs.")
     vf = B[(B.strategy == ("v1m" if LIVE_MOVES is not None else "v1")) & B.code.isin(LIVE_RULES) & ~((B.code == "sellUp") & B.event.isin(FED))].assign(strategy="v1_fed"); B = pd.concat([B, vf], ignore_index=True)
     NAMES = {"none": "no filter", "v1": "v1", "v1m": f"v1 + {MOVES['k']:g} moves", "v1_fed": "v1, live rule", "v2": "v2", "v3": "v3", "sized": "sized", "sized_iv": "sized, options", "late": "late window"}
     print(f"\n=== 10. RETURN ON CAPITAL (selling rules; capital ${a.bankroll:,.0f}, fixed — profits are not re-staked) ===")
     print("'on staked' = net / everything staked (edge per $ per trade). 'on capital' = net / the capital, over the whole period, not annualised. Every trade settles within a day, so the capital in use")
     print("on a day is about that event-day's stake ('largest day'); a book whose largest day is above 100% of capital could not have been run in full on this capital.")
     print("'v1, live rule' = what the live trader runs: v1 with no sell-upside on Fed decision days (trader/fed_days.json, since 2026-12-12) and only the rules listed in")
-    print("trader/live_rules.json (" + ", ".join(sorted(LIVE_RULES)) + "; carry off since 2026-12-13)" + (f", with touch levels at least {LIVE_MOVES:g} typical moves away (since 2026-12-13)" if LIVE_MOVES is not None else "") + ". v1 itself stays as frozen, carry included.")
+    print("trader/live_rules.json (" + ", ".join(sorted(LIVE_RULES)) + "; carry off since 2026-12-13)" + (f", with touch levels at least {LIVE_MOVES:g} typical moves away (since 2026-12-13; {SUNDAY['k']:g} on Sundays since {SUNDAY['start']})" if LIVE_MOVES is not None else "") + ". v1 itself stays as frozen, carry included.")
     alld = sorted(B.event.unique()); rows, run = [], {}
     for s_, nm in NAMES.items():
         x = B[B.strategy == s_]

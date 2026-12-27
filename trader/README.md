@@ -20,6 +20,11 @@
 > price is missing) the touch rules take no trade. The shadow review tracks the same rule as section 13 and its "v1, live rule" row; `replay_check.py`
 > and `sim_check.py` compare the trader with it. Remove the `min_moves` line, commit and redeploy to go back to v1's bands alone.
 >
+> **Sundays need 2.9 (27 Dec 2026).** `"min_moves_by_day": {"Sun": 2.9}` with `"min_moves_by_day_from": "2026-12-27"`: on a New York Sunday the touch
+> rules, first and second trades and the last look alike, need 2.9 typical moves instead of 2.25 (`c70_sunday_and_quiet_evenings.py`, `c71_evening_level_sweep.py`).
+> A day's figure can only be stricter than `min_moves`. Section 13 of the shadow review follows it from the same event-day. Remove the two lines, commit and
+> redeploy to go back. The looser Friday/Saturday version (1.75 moves) is on paper only: section 17 of the shadow review.
+>
 > **Carry is off (13 Dec 2026).** `trader/live_rules.json` lists the rules the trader runs: sell downside and sell upside only. Carry has no v1
 > trade in the shadow record and a thin seven-year margin (`research/scripts/c37_bull_regime.py`). To turn it back on, add `"carry"` to `rules`
 > in that file, commit, and redeploy. The shadow review keeps tracking v1 with carry; its "v1, live rule" row follows this file.

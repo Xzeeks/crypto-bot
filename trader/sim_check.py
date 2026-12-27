@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import duckdb, numpy as np, pandas as pd
 ap = argparse.ArgumentParser(); ap.add_argument("db"); ap.add_argument("--data-dir", default="research/data"); ap.add_argument("--start", default="2026-11-28")
 ap.add_argument("--days", type=float, default=4); ap.add_argument("--live-from", default="2026-12-01"); ap.add_argument("--cap", type=float, default=250, help="must be the cap the review was run with")
-A = ap.parse_args(); HERE = os.path.dirname(os.path.abspath(__file__)); TMP = tempfile.mkdtemp(prefix="simcheck_")
+ap.add_argument("--day-moves-from", default=None, help="TEST ONLY: apply the weekday minimums from this event-day (run c11 with the same option first)"); A = ap.parse_args(); HERE = os.path.dirname(os.path.abspath(__file__)); TMP = tempfile.mkdtemp(prefix="simcheck_")
 from zoneinfo import ZoneInfo
 NY = ZoneInfo("America/New_York"); PRE = {"ethereum": "eth", "bitcoin": "btc"}; CLOCK = [0.0]
 K = {}
@@ -32,6 +32,7 @@ sys.argv = ["live_trader.py", "--books", A.db, "--db", os.path.join(TMP, "trader
             "--bankroll", str(A.cap * 6), "--halt-loss", str(A.cap * 6)]      # the bankroll limit must not bind here: the shadow review it is compared with has none
 ns = {"__name__": "sim", "__file__": os.path.join(HERE, "live_trader.py")}
 exec(compile(open(os.path.join(HERE, "live_trader.py")).read(), "live_trader.py", "exec"), ns)
+if A.day_moves_from: ns["DAYM"] = (ns["DAYM"][0], A.day_moves_from)
 ns["now"] = lambda: CLOCK[0]; ns["log"].setLevel("WARNING")
 def fake_get(self, asset, start, limit=1000):
     t, hi, lo, cl = K[asset]; i = int(np.searchsorted(t, int(start))); j = min(i + limit, int(np.searchsorted(t, int(CLOCK[0]), side="right")))
