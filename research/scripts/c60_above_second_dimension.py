@@ -27,7 +27,8 @@ for asset, pre in PRE.items():
     r2 = pd.Series(np.diff(np.log(c), prepend=np.nan) ** 2); s4 = np.sqrt(r2.rolling(240, min_periods=200).mean().values); s1 = np.sqrt(r2.rolling(60, min_periods=50).mean().values)
     px = lambda t, c=c, t0=t0, n=n: (lambda i: np.where((i >= 0) & (i < n), c[np.clip(i, 0, n - 1)], np.nan))((np.asarray(t, dtype="int64") - t0) // 60 - 1)       # price known at time t = close of the minute that just ended
     d0 = datetime.fromtimestamp(t0, NY).date() + timedelta(days=1); d1 = datetime.fromtimestamp(int(k.open_ts.iloc[-1]), NY).date(); dl = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)]
-    mid = np.array([int(datetime(x.year, x.month, x.day, tzinfo=NY).timestamp()) for x in dl]); sig = pd.Series(np.log(pd.Series(px(mid), index=dl)).diff().rolling(30).std())
+    # cm: midnight prices only: when Binance was offline at New York midnight (5 nights in 2020-21) use its last price before the outage; one missing price used to blank the 30-day volatility for a month (fixed 2026-12-27)
+    mid = np.array([int(datetime(x.year, x.month, x.day, tzinfo=NY).timestamp()) for x in dl]); cm = pd.Series(c).ffill(limit=400).values; sig = pd.Series(np.log(pd.Series(px(mid, cm), index=dl)).diff().rolling(30).std())
     K[asset] = dict(px=px, s4=s4, s1=s1, t0=t0, n=n, sig=sig)
     for x in dl[31:]:
         noon = int(datetime(x.year, x.month, x.day, 12, tzinfo=NY).timestamp()); fin = float(px(noon + 60))                                                             # the 12:00 candle's close settles the ladder
