@@ -148,32 +148,49 @@ class Candles:
         s = self.touch_state(asset, direction, strike, ws, ts)
         if s is None: ALERT.send(f"{SHORT[asset]}: a Binance candle is missing, so {direction}{strike:g} is treated as touched (no trade)", key=("gap", asset))
         return s is not False                                  # unknown counts as touched: no entry on incomplete data
+    def midnight_price(self, asset, d):
+        """The 00:00 New York price of a day: the close of that minute's candle. If Binance was offline at midnight that candle never exists; then the last price before the
+        outage is used (added 2026-12-27; before, one missing price left the 30-day volatility unknown, and the touch rules without a trade, for up to 30 days).
+        Only when a LATER candle exists, so an outage still going on, or a slow answer, gives None and is asked again. Same rule in c11_shadow_review.py and replay_check.py."""
+        dc = self.dc[asset]
+        if d not in dc:
+            m = int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp())
+            try:
+                rows = self._get(asset, m, 1)
+                if not rows: return None
+                if rows[0][0] == m: dc[d] = rows[0][3]
+                else:
+                    prev = [r for r in self._get(asset, m - 1000 * 60, 1000) if r[0] < m]
+                    if not prev: return None
+                    dc[d] = prev[-1][3]; log.warning("%s: no Binance candle at midnight New York of %s; using the price %d min earlier", SHORT[asset], d, (m - prev[-1][0]) // 60)
+            except Exception as e: log.warning("daily close %s %s: %s", asset, d, e); return None
+        return dc[d]
+    def seen_touch(self, asset, direction, strike, ws, ts):
+        """For settling only: (level reached in the minutes Binance has, number of minutes missing), over the finished minutes in [ws, ts)."""
+        k = self.k[asset]; t = -(-int(ws) // 60) * 60; hit = False; gap = 0
+        while t <= int(ts) - 60:
+            v = k.get(t); t += 60
+            if v is None: gap += 1
+            elif (direction == "↑" and v[0] >= strike) or (direction == "↓" and v[1] <= strike): hit = True
+        return hit, gap
     def above_avg(self, asset, date):
         """Day's 00:00 New York price (close of that minute's candle) at or above the average of the last 30 such prices, itself included."""
-        dc = self.dc[asset]; vals = []
+        vals = []
         for i in range(30):
             d = date - timedelta(days=i)
-            if d not in dc:
-                m = int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp())
-                try: rows = self._get(asset, m, 1)
-                except Exception as e: log.warning("daily close %s %s: %s", asset, d, e); return None
-                if not rows or rows[0][0] != m: return None
-                dc[d] = rows[0][3]
-            vals.append(dc[d])
+            v = self.midnight_price(asset, d)
+            if v is None: return None
+            vals.append(v)
         return vals[0] >= sum(vals) / 30
     def rv(self, asset, date):
         """The past 30 days' volatility, annualised %, from the 31 daily 00:00 New York prices up to `date` (the review's 'rv': sample
         standard deviation of 30 daily log returns x sqrt(365) x 100, rounded to 0.1). None if a price is missing."""
-        dc = self.dc[asset]; vals = []
+        vals = []
         for i in range(31):
             d = date - timedelta(days=i)
-            if d not in dc:
-                m = int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp())
-                try: rows = self._get(asset, m, 1)
-                except Exception as e: log.warning("daily close %s %s: %s", asset, d, e); return None
-                if not rows or rows[0][0] != m: return None
-                dc[d] = rows[0][3]
-            vals.append(dc[d])
+            v = self.midnight_price(asset, d)
+            if v is None: return None
+            vals.append(v)
         if min(vals) <= 0: return None
         lr = [math.log(vals[i] / vals[i + 1]) for i in range(30)]; mu = sum(lr) / 30
         return round(math.sqrt(sum((x - mu) ** 2 for x in lr) / 29) * math.sqrt(365) * 100, 1)
@@ -417,7 +434,7 @@ def sweep_working(engine):
 def settle():
     for pid, mode, code, asset, ed, d, k, side, cost, shares, fee, ws, rts in db.execute(
             "SELECT id, mode, code, asset, event_date, direction, strike, side, cost, shares, fee, window_start, resolve_ts FROM positions WHERE outcome IS NULL AND status IN ('filled','dry') AND cost>0").fetchall():
-        t = now(); win = None
+        t = now(); win = None; gap_note = ""
         if code == "carry":
             if t < rts + 90: continue
             c = PRICES.close_at(asset, rts - 60)
@@ -428,10 +445,16 @@ def settle():
             s = PRICES.touch_state(asset, d, k, ws, min(t, we))
             if s is True: win = False
             elif s is False and t >= we + 120: win = True
+            elif s is None:                                        # Binance was offline for part of the day: no trade happened there in those minutes, so the ones it has decide. A win waits 30 minutes, in case the candles are only late
+                hit, gap = PRICES.seen_touch(asset, d, k, ws, min(t, we))
+                if hit: win = False
+                elif t >= we + 1800 and max(PRICES.k[asset], default=0) >= we: win = True      # only once Binance has data from after the day's end
+                else: continue
+                gap_note = f"\nBinance had no data for {gap} minute(s) of that day, so check this result on polymarket.com."
             else: continue
         pnl = (shares - cost - fee) if win else (-cost - fee)
         db.execute("UPDATE positions SET outcome=?, pnl=?, settled_ts=? WHERE id=?", (1 if win else 0, pnl, int(t), pid)); event("settle", pid=pid, win=win, pnl=pnl)
-        msg = f"{mode.upper()} {'WON' if win else 'LOST'}: {SHORT[asset]} {code} {d}{k:g} ({ed}): ${pnl:+,.2f} on ${cost:,.2f}. {summary(mode)}"
+        msg = f"{mode.upper()} {'WON' if win else 'LOST'}: {SHORT[asset]} {code} {d}{k:g} ({ed}): ${pnl:+,.2f} on ${cost:,.2f}. {summary(mode)}" + gap_note
         if mode == "live" or not win: ALERT.send(msg + ("\nWinning shares turn into cash only after you claim them on polymarket.com." if mode == "live" and win else ""))
         else: log.info(msg)
 

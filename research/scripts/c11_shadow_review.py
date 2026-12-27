@@ -82,7 +82,9 @@ def load_k(asset):
     kk = pd.concat(parts).drop_duplicates("open_ts").sort_values("open_ts").set_index("open_ts").close
     f0 = datetime.fromtimestamp(kk.index[0], NY).date() + timedelta(days=1); f1 = datetime.fromtimestamp(kk.index[-1], NY).date()
     dl = [f0 + timedelta(days=i) for i in range((f1 - f0).days + 1)]
-    dc = pd.Series({d: kk.get(int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp()), np.nan) for d in dl}).ffill()
+    def mid_px(m):                                      # Binance offline at midnight: its last price before the outage, as the live trader's midnight_price() (2026-12-27; no such night since the logger started)
+        i = int(np.searchsorted(kk.index.values, m, side="right")) - 1; return kk.values[i] if i >= 0 and m - kk.index.values[i] <= 60000 else np.nan
+    dc = pd.Series({d: mid_px(int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp())) for d in dl}).ffill()
     rv = np.log(dc).diff().rolling(30).std() * np.sqrt(365) * 100          # 30-day realized vol, annualized %, as known at the start of each day
     return kk, dc, dc.rolling(30).mean(), rv
 def load_range(asset, t_min):

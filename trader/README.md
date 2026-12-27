@@ -16,8 +16,9 @@
 
 > **Distance in typical moves (13 Dec 2026).** `trader/live_rules.json` sets `"min_moves": 2.25`: sell downside and sell upside only take a level
 > that is at least 2.25 typical moves away for the time left (one typical move = the past 30 days' daily move x sqrt(hours left / 24)). v1's own
-> bands still apply, so a trade only ever moves further away or later in the evening. If the 30-day figure cannot be worked out (a Binance daily
-> price is missing) the touch rules take no trade. The shadow review tracks the same rule as section 13 and its "v1, live rule" row; `replay_check.py`
+> bands still apply, so a trade only ever moves further away or later in the evening. If Binance was offline at midnight New York, that
+> night's last price before the outage is used (27 Dec 2026); an event day with missing minutes still takes no new touch trade. If the 30-day figure
+> cannot be worked out at all, the touch rules take no trade. The shadow review tracks the same rule as section 13 and its "v1, live rule" row; `replay_check.py`
 > and `sim_check.py` compare the trader with it. Remove the `min_moves` line, commit and redeploy to go back to v1's bands alone.
 >
 > **Sundays need 2.9 (27 Dec 2026).** `"min_moves_by_day": {"Sun": 2.9}` with `"min_moves_by_day_from": "2026-12-27"`: on a New York Sunday the touch

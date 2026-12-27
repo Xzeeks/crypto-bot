@@ -34,7 +34,9 @@ class Hist:
             kk = self.k[asset][3]; t0, t1 = int(k.open_ts.iloc[0]), int(k.open_ts.iloc[-1])
             f0 = datetime.fromtimestamp(t0, NY).date() + timedelta(days=1); f1 = datetime.fromtimestamp(t1, NY).date()
             dl = [f0 + timedelta(days=i) for i in range((f1 - f0).days + 1)]
-            dc = pd.Series({d: kk.get(int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp()), np.nan) for d in dl}).ffill()
+            ts_, cl_ = k.open_ts.values.astype("int64"), k.close.values
+            def mid_px(m): i = int(np.searchsorted(ts_, m, side="right")) - 1; return cl_[i] if i >= 0 and m - ts_[i] <= 60000 else np.nan      # as live_trader's midnight_price() and c11
+            dc = pd.Series({d: mid_px(int(datetime(d.year, d.month, d.day, tzinfo=NY).timestamp())) for d in dl}).ffill()
             self.dc[asset], self.ma[asset] = dc, dc.rolling(30).mean(); self.rvs = getattr(self, "rvs", {}); self.rvs[asset] = np.log(dc).diff().rolling(30).std() * np.sqrt(365) * 100
     def close_at(self, asset, minute_ts):
         v = self.k[asset][3].get(int(minute_ts)); return None if v is None or v != v else float(v)
