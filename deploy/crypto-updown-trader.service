@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/crypto-bot
-ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/trader/updown_trader.py --size 10
+ExecStart=/root/crypto-bot/.venv/bin/python /root/crypto-bot/trader/updown_trader.py --rule price --size 10 --stop-drop 40
 Restart=always
 RestartSec=15
 Environment=PYTHONUNBUFFERED=1
