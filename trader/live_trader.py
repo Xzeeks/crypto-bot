@@ -290,6 +290,12 @@ def report_missed(engine, asset, rows, ts, why, size=None):
             MISSED.add(it["key"]); event("missed", why=why, cell=it["cell"], event_date=it["event_date"], direction=it["direction"], strike=it["strike"], price=round(it["best_px"], 4), pct=round(it["pct"], 2), hours=round(it["hours"], 2), moves=None if it["moves"] is None else round(it["moves"], 2))
             ALERT.send(f"MISSED ({why}): {it['cell']} {it['direction']}{it['strike']:g} ({it['event_date']}) - No at {it['best_px']:.3f}, {it['pct']:.1f}% away" + (f", {it['moves']:.2f} moves" if it["moves"] is not None else "") + f", {it['hours']:.1f}h left. "
                        "Not ordered. It will be ordered if that changes while the level still qualifies.")
+        for x in list(engine.over):                                # a SECOND trade on a rule, asset and day that already has its first (added 2027-01-02: with the wallet under $20 in all it was skipped without a word)
+            engine.seen.discard(x["key"])
+            if not a.second_trades or x["key"] in MISSED or filled_today(x) != 1: continue
+            MISSED.add(x["key"]); event("missed", why=why + " [second trade]", cell=x["cell"], event_date=x["event_date"], direction=x["direction"], strike=x["strike"], price=round(x["best_px"], 4), pct=round(x["pct"], 2), hours=round(x["hours"], 2), moves=None if x["moves"] is None else round(x["moves"], 2))
+            ALERT.send(f"MISSED ({why}) [second trade]: {x['cell']} {x['direction']}{x['strike']:g} ({x['event_date']}) - No at {x['best_px']:.3f}, {x['pct']:.1f}% away" + (f", {x['moves']:.2f} moves" if x["moves"] is not None else "") + f", {x['hours']:.1f}h left. "
+                       "Not ordered. It will be ordered if that changes while the level still qualifies.")
     finally: engine.cap = keep; engine.over.clear()
 def missed_line(ed):
     n = db.execute("SELECT COUNT(*) FROM events WHERE kind IN ('missed', 'last_look_stop') AND detail LIKE ?", (f'%"event_date": "{ed}"%',)).fetchone()[0]
