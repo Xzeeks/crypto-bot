@@ -108,7 +108,8 @@ Back to dry: `ssh nba-droplet "rm /root/crypto-bot/data/trader_mode"`. Stop ever
 ## 4-hour Up or Down trader (added 2026-12-26; PRICE RULE from 2026-12-31)
 `trader/updown_trader.py`, service `crypto-updown-trader`. `--rule price` runs c78's rule P (buy the leader at 1 - 2 x its estimated risk or less; seven months of history in c81 and c83);
 `--rule lead` runs the first rule, c62. To go back: put `--rule lead` in `deploy/crypto-updown-trader.service` and redeploy. With its own mode file, stake and halt; `live_trader.py` is not involved.
-- live: `echo live > /root/crypto-bot/data/trader_mode_updown`; dry: remove that file; the price rule stops $40 below its high point (`--stop-drop`, c82), the first rule after any loss; resume: `touch /root/crypto-bot/RESUME_UPDOWN`; `KILL_CRYPTO` stops both traders.
+- live: `echo live > /root/crypto-bot/data/trader_mode_updown`; dry: remove that file; the price rule stops $60 below its high point, all coins together (`--stop-drop`; $40 until SOL and XRP were added, c82, c89), the first rule after any loss; resume: `touch /root/crypto-bot/RESUME_UPDOWN`; `KILL_CRYPTO` stops both traders.
+- coins: `--coins` in the service file. SOL and XRP since January 2027 (c89), from `books_updown_more.sqlite`; to take them out again: `--coins btc,eth --stop-drop 40`. Checks: `trader/updown_alts_check.py`.
 - $ a trade: `--size` in `deploy/crypto-updown-trader.service` (10 to start).
 - positions: table `ud_positions` in `data/trader.sqlite`; offline checks: `trader/updown_sim_check.py --price` (price rule) and without `--price` (first rule).
 - it shares the wallet: its open trades lower the free cash that `live_trader.py` sizes from.

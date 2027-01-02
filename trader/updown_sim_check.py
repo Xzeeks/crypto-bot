@@ -11,7 +11,7 @@ D = os.path.join(R, "research/data"); P = lambda n: os.path.join(D, n); BAD = []
 def check(n, ok, extra=""): print(("PASS " if ok else "FAIL ") + n + (f"  {extra}" if extra else "")); BAD.extend([] if ok else [n])
 with contextlib.redirect_stdout(io.StringIO()): sys.argv = ["c62", "--data-dir", D]; C = runpy.run_path(os.path.join(R, "research/scripts/c62_updown_paper.py"))
 ALL = {}
-for c in U.SYMBOL:
+for c in ("btc", "eth"):
     k = {}
     for f in (f"{c}_hit.duckdb", f"{c}_above.duckdb"):
         d = duckdb.connect(P(f), read_only=True); k.update({r[0]: (r[0], r[1], r[2], r[3]) for r in d.execute("SELECT open_ts, high, low, close FROM klines").fetchall()}); d.close()

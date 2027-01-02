@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""updown_trader.py — trades the 4-hour "Up or Down" rule (BTC, ETH) with its own switch, stake and halt. Separate from live_trader.py on purpose:
+"""updown_trader.py — trades the 4-hour "Up or Down" rule (BTC, ETH; with --coins also SOL and XRP) with its own switch, stake and halt. Separate from live_trader.py on purpose:
 nothing here changes or restarts the trader of the daily "hit" ladders.
 
-    python trader/updown_trader.py --rule price --size 10 --stop-drop 40      # as crypto-updown-trader.service runs it
+    python trader/updown_trader.py --rule price --coins btc,eth,sol,xrp --size 10 --stop-drop 60      # as crypto-updown-trader.service runs it
     python trader/updown_trader.py --status               # print the ledger and exit
 
 TWO RULES, chosen with --rule. Both: 30-120 minutes left in a window, buy the side that is ahead, one trade per window, held to the end.
@@ -17,6 +17,8 @@ LIVE only while --mode-file contains the word live (its own file, not live_trade
     echo live > /root/crypto-bot/data/trader_mode_updown      # go
     rm /root/crypto-bot/data/trader_mode_updown               # back to dry (open positions are still settled)
     touch /root/crypto-bot/KILL_CRYPTO                        # stops new orders of BOTH traders, here and in the order sidecar
+SOL and XRP (from January 2027, price rule only) follow the same rule with nothing refitted: 513 trades over seven months, 17 lost (c89). Their order books come from the second logger's file (--books-more),
+which also holds daily windows: only family updown4h is read. The stop counts all coins together; with four coins the deepest fall in those months was $49 at $10 a trade, hence $60.
 SAFEGUARDS: --size $ a trade; at most one filled trade per coin and window; after a stop (rule lead: ANY losing live trade; rule price: --stop-drop
 dollars below its high point) nothing is ordered until --resume-file is touched; an order is
 sent only if the wallet's last reading (under 5 minutes old) covers it; last look: Binance's price and Polymarket's book are read again just before each
@@ -31,14 +33,14 @@ from zoneinfo import ZoneInfo
 import requests
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from trader import queue_schema
-NY = ZoneInfo("America/New_York"); log = logging.getLogger("updown"); SYMBOL = {"btc": "BTCUSDT", "eth": "ETHUSDT"}; STRATEGY = "crypto_updown4h"
+NY = ZoneInfo("America/New_York"); log = logging.getLogger("updown"); SYMBOL = {"btc": "BTCUSDT", "eth": "ETHUSDT", "sol": "SOLUSDT", "xrp": "XRPUSDT"}; MORE = ("sol", "xrp"); STRATEGY = "crypto_updown4h"
 KLINES = "https://data-api.binance.vision/api/v3/klines"; TICKER = "https://data-api.binance.vision/api/v3/ticker/price"; CLOB_BOOK = "https://clob.polymarket.com/book"; GAMMA = "https://gamma-api.polymarket.com/events"
 RISK = [-1.582734, -0.291154, -0.283241, -0.167624, -1.170186, -0.170716, -0.339977, 0.278742, -0.019051]      # c62's loss model, fitted on 2020-24 candles, frozen
 PRICE = dict(k=2.0, look_k=1.75, lead=0.3, floor=0.60, top=0.99)      # rule price: pay up to 1 - k x risk; the last look allows 1 - look_k x risk on the fresh price, for ordinary jitter in those seconds
 TERMINAL = ("filled", "partially_filled", "canceled", "rejected", "expired"); MONTH = 43200
 def parser():
     ap = argparse.ArgumentParser(); D = "/root/crypto-bot/data/"
-    ap.add_argument("--books", default=D + "books_updown.sqlite"); ap.add_argument("--db", default=D + "trader.sqlite"); ap.add_argument("--mode-file", default=D + "trader_mode_updown"); ap.add_argument("--kill-file", default="/root/crypto-bot/KILL_CRYPTO")
+    ap.add_argument("--books", default=D + "books_updown.sqlite"); ap.add_argument("--books-more", default=D + "books_updown_more.sqlite", help="order books of SOL and XRP"); ap.add_argument("--coins", default="btc,eth"); ap.add_argument("--db", default=D + "trader.sqlite"); ap.add_argument("--mode-file", default=D + "trader_mode_updown"); ap.add_argument("--kill-file", default="/root/crypto-bot/KILL_CRYPTO")
     ap.add_argument("--resume-file", default="/root/crypto-bot/RESUME_UPDOWN"); ap.add_argument("--lark", default=os.path.expanduser("~/.config/crypto_trader/lark.json")); ap.add_argument("--size", type=float, default=10, help="$ a trade")
     ap.add_argument("--rule", choices=("lead", "price"), default="lead"); ap.add_argument("--stop-drop", type=float, default=40, help="rule price: stop once this many $ below the high point since the last start or resume")
     ap.add_argument("--k", type=float, default=1.5); ap.add_argument("--limit", type=float, default=0.975); ap.add_argument("--left", type=float, nargs=2, default=(30, 120)); ap.add_argument("--look-slack", type=float, default=0.25); ap.add_argument("--look-drop", type=float, default=0.03)
@@ -124,7 +126,9 @@ class Trader:
         s.db.executescript(SCHEMA); have = [x[1] for x in s.db.execute("PRAGMA table_info(ud_positions)")]
         for c, ty in (("rule", "TEXT"), ("risk", "REAL")):
             if c not in have: s.db.execute(f"ALTER TABLE ud_positions ADD COLUMN {c} {ty}")
-        s.mode = s.get_mode(); s.said = set(); s.last = {x: 0 for x in SYMBOL}; s.asked = {}; s.books = None
+        s.mode = s.get_mode(); s.said = set(); s.last = {x: 0 for x in SYMBOL}; s.asked = {}; s.books = s.more = None; s.coins = [c for c in a.coins.split(",") if c]; bad = [c for c in s.coins if c not in SYMBOL or (c in MORE and a.rule != "price")]
+        if bad or not s.coins: raise SystemExit(f"--coins {a.coins}: unknown, empty, or SOL/XRP without --rule price")
+        s.names = ", ".join(c.upper() for c in s.coins)
     # ---- small helpers
     def get_mode(s):
         try: return "live" if open(s.a.mode_file).read().strip().lower() == "live" else "dry"
@@ -199,13 +203,16 @@ class Trader:
         if ask < best - s.a.look_drop - 1e-9: return False, f"the price dropped suddenly: {ask:.3f} against {best:.3f} a moment ago"
         return True, ""
     def consider(s, coin, blocked):
-        a = s.a; r = s.books.execute("SELECT b.ts, b.t0, b.t1, b.bids_json, b.asks_json, m.up_token, m.down_token FROM books b JOIN markets m ON m.asset=b.asset AND m.t0=b.t0 WHERE b.asset=? ORDER BY b.ts DESC LIMIT 1", (coin,)).fetchone()
+        a = s.a; r = (s.more if coin in MORE else s.books).execute("SELECT b.ts, b.t0, b.t1, b.bids_json, b.asks_json, m.up_token, m.down_token FROM books b JOIN markets m ON m.family=b.family AND m.asset=b.asset AND m.t0=b.t0 WHERE b.asset=? AND b.family='updown4h' ORDER BY b.ts DESC LIMIT 1", (coin,)).fetchone()
         if r is None or r[0] <= s.last[coin]: return
         ts, t0, t1, bids, asks, up_t, dn_t = r; s.last[coin] = ts; t = now(); left = (t1 - int(t) // 60 * 60) / 60
         if t - ts > a.max_tick_age or not a.left[0] <= left <= a.left[1]: return
         if s.db.execute("SELECT 1 FROM ud_positions WHERE mode=? AND asset=? AND t0=? AND (cost>0 OR status='working')", (s.mode, coin, t0)).fetchone(): return
         s.px.refresh(coin); g = s.px.lead(coin, t0, t1, t)
-        if g is None: s.lark.send(f"{coin.upper()}: Binance minutes are missing, so the rule cannot be worked out", key=("gap", coin)); return
+        if g is None:
+            k = s.px.k[coin]; m = int(t) // 60 * 60 - 60; r0 = k.get(int(t0) - 60)
+            if r0 and m in k and k[m][0] == r0[1] and s.px.vols(coin, m): return      # exactly at the opening price: nobody is ahead (happens with SOL and XRP, whose prices move in larger steps)
+            s.lark.send(f"{coin.upper()}: Binance minutes are missing, so the rule cannot be worked out", key=("gap", coin)); return
         if not s.passes(g): return
         side = "Up" if g["up"] else "Down"; token = up_t if g["up"] else dn_t; lv = sorted((float(p), float(z)) for p, z in json.loads(asks)) if g["up"] else sorted((round(1 - float(p), 4), float(z)) for p, z in json.loads(bids)); top, x = s.top(g, t0)
         if top is None: return
@@ -269,7 +276,11 @@ class Trader:
     def after_loss(s):
         how = f"To resume: ssh nba-droplet \"touch {s.a.resume_file}\""
         if s.a.rule == "lead": return "\nSTOPPED after this loss. " + how
-        d, c = s.drop(); return f"\nSTOPPED: it is ${d:.2f} below its high point (the limit is ${s.a.stop_drop:g}). Look at it before restarting. {how}" if s.stopped() else f"\nStill trading: ${d:.2f} below its high point; it stops at ${s.a.stop_drop:g}. A loss like this is expected about every five days."
+        d, c = s.drop(); return f"\nSTOPPED: it is ${d:.2f} below its high point (the limit is ${s.a.stop_drop:g}). Look at it before restarting. {how}" if s.stopped() else f"\nStill trading: ${d:.2f} below its high point; it stops at ${s.a.stop_drop:g}. A loss like this is expected about every {'three' if len(s.coins) > 2 else 'five'} days."
+    def logged_now(s, coin):
+        """SOL and XRP are only logged in the last 150 minutes of a window: silence before that is normal."""
+        if coin not in MORE: return True
+        d = datetime.fromtimestamp(now(), NY); return 240 - (d.hour % 4 * 60 + d.minute) < 130
     # ---- one pass
     def step(s):
         a = s.a; m = s.get_mode()
@@ -284,9 +295,14 @@ class Trader:
             blocked = s.stopped()
             if blocked is None and not s.sidecar(): blocked = "the order sidecar is not responding"
         if s.books is None: s.books = sqlite3.connect(f"file:{a.books}?mode=ro", uri=True, timeout=30)
-        for coin in SYMBOL:
-            s.consider(coin, blocked)
-            if s.last[coin] and now() - s.last[coin] > 900: s.lark.send(f"no new {coin.upper()} 4-hour book snapshot for 15 minutes: is crypto-updown-logger running?", key=("stale", coin), every=6 * 3600)
+        for coin in s.coins:
+            try:
+                if coin in MORE and s.more is None: s.more = sqlite3.connect(f"file:{a.books_more}?mode=ro", uri=True, timeout=30)
+                s.consider(coin, blocked)
+            except sqlite3.Error as e:                              # one logger's file must not stop the other coins
+                if coin not in MORE: raise
+                log.warning("books of %s: %s", coin, e); s.lark.send(f"{coin.upper()}: its order books cannot be read ({e}); the other coins go on", key=("books", coin), every=6 * 3600); continue
+            if s.last[coin] and now() - s.last[coin] > 900 and s.logged_now(coin): s.lark.send(f"no new {coin.upper()} 4-hour book snapshot for 15 minutes: is crypto-updown-{'more-' if coin in MORE else ''}logger running?", key=("stale", coin), every=6 * 3600)
         s.kv("ud_heartbeat", iso())
 def main():
     a = parser().parse_args(); logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"); T = Trader(a)
@@ -294,8 +310,8 @@ def main():
         for m in ("live", "dry"): print(T.summary(m))
         for r in T.db.execute("SELECT mode, asset, datetime(t0,'unixepoch'), side, status, ROUND(cost,2), avg_px, outcome, ROUND(pnl,2), note FROM ud_positions ORDER BY id DESC LIMIT 20"): print(r)
         return
-    for c in SYMBOL: T.px.refresh(c)
-    T.lark.send(f"started in {T.mode.upper()} mode: 4-hour Up or Down, BTC and ETH, ${a.size:g} a trade, {a.left[0]:g}-{a.left[1]:g} min left, " + (f"lead {a.k:g}+ typical moves on both measures, {a.limit:g} or less; stops after any losing trade" if a.rule == "lead" else f"PRICE RULE: buys the leading side at 1 - {PRICE['k']:g} x its estimated risk or less, {PRICE['floor']:g} to {PRICE['top']:g}; stops ${a.stop_drop:g} below its high point (now ${T.drop()[0]:.2f} below)") + f". {len(T.px.k['btc']):,} BTC and {len(T.px.k['eth']):,} ETH minutes loaded.\n{T.summary('live')}")
+    for c in T.coins: T.px.refresh(c)
+    T.lark.send(f"started in {T.mode.upper()} mode: 4-hour Up or Down, {T.names}, ${a.size:g} a trade, {a.left[0]:g}-{a.left[1]:g} min left, " + (f"lead {a.k:g}+ typical moves on both measures, {a.limit:g} or less; stops after any losing trade" if a.rule == "lead" else f"PRICE RULE: buys the leading side at 1 - {PRICE['k']:g} x its estimated risk or less, {PRICE['floor']:g} to {PRICE['top']:g}; stops ${a.stop_drop:g} below its high point (now ${T.drop()[0]:.2f} below)") + f". Minutes loaded: {', '.join(f'{c.upper()} {len(T.px.k[c]):,}' for c in T.coins)}.\n{T.summary('live')}")
     while True:
         try: T.step()
         except Exception as e: log.exception("loop error"); T.lark.send(f"error in the loop: {type(e).__name__}: {e}", key=("err", type(e).__name__))

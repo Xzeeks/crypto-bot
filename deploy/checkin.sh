@@ -30,6 +30,7 @@ add "XRP minute prices"       "" "$P $S/c7_hit_pull.py --asset xrp --days 5 --sk
 add "SOL/XRP 4-hour trades"   "" "$P $S/c59_updown_pull.py --days 12 --windows 240 --assets sol,xrp --out updown_more.duckdb"
 add "daily up/down trades"    "" "$P $S/c59_updown_pull.py --days 12 --windows 1440 --assets btc,eth,sol,xrp --out updown_more.duckdb"
 add "other up/down (paper)"   "$D/c66_updown_more_paper.txt" "$P $S/c66_updown_more_paper.py"
+add "price rule, other markets (paper)" "$D/c87_price_rule_sol_xrp.txt" "$P $S/c87_price_rule_sol_xrp.py"
 add "live against its rule"    "$D/c54_live_vs_shadow.txt" "$P $S/c54_live_vs_shadow.py"
 N=${#CMDS[@]}; T0=$(date +%s)
 for ((i = 0; i < N; i++)); do
